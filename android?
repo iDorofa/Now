@@ -353,8 +353,11 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         if (d.parts.isNotEmpty()) {
             val minX = d.parts.filter { !it.type.isStatic() }.minOfOrNull { it.gx - it.radius() } ?: 0f
             val maxX = d.parts.filter { !it.type.isStatic() }.maxOfOrNull { it.gx + it.radius() } ?: 1f
+            // В космосе аппарат ставится непосредственно на поверхность Земли.
+            // Отдельную горизонтальную площадку не создаём: поверхность планеты
+            // уже имеет собственные физические EdgeShape-коллайдеры.
             val platformY = if (d.map == Terrain.SPACE_MAP)
-                createSpaceLaunchPlatform(minX - 2f, maxX + 2f)
+                spaceLaunchSurfaceY()
             else createLaunchPlatform(minX - 2f, maxX + 2f)
             for (p in d.parts) {
                 if (p.type.isStatic()) continue
@@ -480,8 +483,11 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         if (spawnAt == null) run {
             val minX = newParts.filter { !it.type.isStatic() }.minOfOrNull { it.gx - it.radius() } ?: offsetX.toFloat()
             val maxX = newParts.filter { !it.type.isStatic() }.maxOfOrNull { it.gx + it.radius() } ?: (offsetX.toFloat() + 1f)
+            // В космосе аппарат ставится непосредственно на поверхность Земли.
+            // Отдельную горизонтальную площадку не создаём: поверхность планеты
+            // уже имеет собственные физические EdgeShape-коллайдеры.
             val platformY = if (d.map == Terrain.SPACE_MAP)
-                createSpaceLaunchPlatform(minX - 2f, maxX + 2f)
+                spaceLaunchSurfaceY()
             else createLaunchPlatform(minX - 2f, maxX + 2f)
             for (p in newParts) {
                 if (p.type.isStatic()) continue
@@ -1232,6 +1238,12 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             bounds[1] = body.position.x + local[1]
             bounds[2] = body.position.y + local[2]
         }
+    }
+
+    /** Высота поверхности Земли в верхней точке для размещения стартового аппарата. */
+    private fun spaceLaunchSurfaceY(): Float {
+        val earth = celestialBodies.firstOrNull { it.name == "Земля" } ?: return 0f
+        return earth.y + celestialSurfaceRadius(earth, (Math.PI * 0.5).toFloat()) + 0.04f
     }
 
     /** Создаёт физическую горизонтальную стартовую площадку под отдельный запуск. */
