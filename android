@@ -4,6 +4,7 @@ import org.jbox2d.callbacks.ContactImpulse
 import org.jbox2d.callbacks.RayCastCallback
 import org.jbox2d.callbacks.ContactListener
 import org.jbox2d.collision.Manifold
+import org.jbox2d.collision.WorldManifold
 import org.jbox2d.collision.shapes.CircleShape
 import org.jbox2d.collision.shapes.EdgeShape
 import org.jbox2d.collision.shapes.PolygonShape
@@ -26,6 +27,7 @@ import org.jbox2d.dynamics.joints.RevoluteJointDef
 import org.jbox2d.dynamics.joints.RopeJointDef
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -42,6 +44,7 @@ class MapDef(
 )
 
 object Terrain {
+    const val SPACE_MAP = 7
     const val WALL_X = -25f
 
     val maps = listOf(
@@ -50,7 +53,9 @@ object Terrain {
         MapDef("Горы", 0xFFB0C4DE.toInt(), 0xFF6B6B6B.toInt(), 0xFF8D9B8F.toInt(), null),
         MapDef("Трамплины", 0xFFFFD8A8.toInt(), 0xFF8D5524.toInt(), 0xFFE0A030.toInt(), null),
         MapDef("Ямы и ступени", 0xFFC9BDEB.toInt(), 0xFF5D4037.toInt(), 0xFF7CB342.toInt(), null),
-        MapDef("Лунные кратеры", 0xFF0B0F2B.toInt(), 0xFF8E8E93.toInt(), 0xFFBDBDC2.toInt(), null)
+        MapDef("Лунные кратеры", 0xFF0B0F2B.toInt(), 0xFF8E8E93.toInt(), 0xFFBDBDC2.toInt(), null),
+        MapDef("Город", 0xFF9CC8EC.toInt(), 0xFF4A4E55.toInt(), 0xFFB5B8BD.toInt(), null),
+        MapDef("Космос", 0xFF030712.toInt(), 0xFF030712.toInt(), 0xFF030712.toInt(), 0f)
     )
 
     private fun smooth(t: Float): Float {
@@ -88,7 +93,7 @@ object Terrain {
     /** Линия земли на ровной площадке: нижняя граница клетки строительства (y = -0.5). */
     const val GROUND = -0.5f
 
-    fun height(x: Float, hills: Float, map: Int): Float = GROUND + shape(x, hills, map)
+    fun height(x: Float, hills: Float, map: Int): Float = if (map == SPACE_MAP) -10000f else GROUND + shape(x, hills, map)
 
     private fun shape(x: Float, hills: Float, map: Int): Float {
         val u = x - 18f
@@ -96,6 +101,7 @@ object Terrain {
         val k = smooth(u / 30f)
         val hs = hills / 2.5f
         return when (map) {
+            6 -> 0f // город: ровные улицы
             1 -> k * (0.3f * hs * sin(0.06f * u) + ramp(u, 40f, 100f, 3f * hs, 14f))
             2 -> k * hs * (2.2f * sin(0.05f * u) + 1.3f * sin(0.13f * u + 1f) + 0.5f * sin(0.31f * u) + 0.04f * u)
             3 -> k * ramp(u, 30f, 55f, 4f * hs, 12f)
@@ -127,6 +133,9 @@ class Proj(val body: Body, var life: Float) {
 
 /** Ящик сооружения (подвижный). */
 class SBox(val body: Body, val w: Float, val h: Float, val color: Int, val tnt: Boolean = false) {
+    /** 0 — обычный ящик/стена; 1 — житель, 2 — растение, 3 — торшер, 4 — телевизор, 5 — кот (украшения домов). */
+    var deco = 0
+    var seed = 0
     var boom = false
     var px = 0f
     var py = 0f
@@ -138,6 +147,44 @@ class Boom(val x: Float, val y: Float, val r: Float, var t: Float)
 
 /** Осколок сломанной детали (только для рисования). */
 class Debris(var x: Float, var y: Float, var vx: Float, var vy: Float, val color: Int, var life: Float)
+
+/** Сломанная деталь, оставшаяся физическим обломком в текущей миссии. */
+class Wreckage(val body: Body, val part: Part)
+
+class CelestialBody(
+    val name: String, val radius: Float, val color: Int, val mu: Float,
+    val orbitRadius: Float = 0f, val orbitPeriod: Float = 0f, val phase: Float = 0f,
+    var x: Float = 0f, var y: Float = 0f, var body: Body? = null,
+    val atmosphereHeight: Float = 0f, val surfaceDensity: Float = 0f,
+    val atmosphereScaleHeight: Float = 1f, val hasSolidSurface: Boolean = true,
+    val orbitParentName: String? = null
+)
+
+/** Радиус одной и той же процедурной поверхности для физики и отрисовки. */
+fun celestialSurfaceRadius(body: CelestialBody, angle: Float): Float {
+    val r = body.radius
+    val seed = (body.name.hashCode() and 0x7fff).toFloat() * 0.0007f
+    val relief = 0.022f * sin(angle * 5f + seed) +
+        0.014f * sin(angle * 11f - seed * 1.7f) +
+        0.008f * sin(angle * 19f + seed * 2.3f)
+    return (r * (1f + relief)).coerceAtLeast(r * 0.94f)
+}
+
+data class SpaceFlightReadout(
+    val bodyName: String,
+    val altitude: Float,
+    val relativeSpeed: Float,
+    val circularSpeed: Float,
+    val escapeSpeed: Float,
+    val radialSpeed: Float,
+    val orbitBound: Boolean,
+    val periapsisAltitude: Float,
+    val apoapsisAltitude: Float,
+    val eccentricity: Float,
+    val surfaceContact: Boolean,
+    val landed: Boolean,
+    val contactSpeed: Float
+)
 
 class Sim(val d: Design, val needControl: Boolean = true) {
     companion object {
@@ -156,7 +203,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         const val DMG_PER_DV = 15f
     }
 
-    val world = World(Vec2(0f, -d.gravity))
+    val world = World(Vec2(0f, if (d.map == Terrain.SPACE_MAP) 0f else -d.gravity))
     val partBody = HashMap<Int, Body>()
     val partLocal = HashMap<Int, Vec2>()
     private val partFixture = HashMap<Int, Fixture>()
@@ -164,6 +211,9 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     private val carBase = HashMap<Int, Int>()
     private val carGroup = HashMap<Int, Int>()
     private var docksChanged = false
+    /** Участки города, у которых сейчас есть физические тела (пустой список — участок пропущен). */
+    private val cityLots = HashMap<Int, List<SBox>>()
+    private var cityTick = 0
     private fun gi(p: Part): Int = if (d.carHit) (carGroup[p.id] ?: -1) else -1
     private val wheelJoint = HashMap<Int, RevoluteJoint>()
     /** колесо -> id детали, на которой оно закреплено (нет записи = колесо свободное) */
@@ -178,6 +228,8 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     val gChute = BooleanArray(5)
     /** Поршни: -1 задвинуть, +1 выдвинуть. */
     val gPiston = FloatArray(5)
+    /** Кнопки МАГНИТ групп 1..4 (магниты не включаются газом). */
+    val gMagnet = BooleanArray(5)
     /** Гироскопы по умолчанию включены. */
     val gGyro = BooleanArray(5) { true }
     val gDock = BooleanArray(5)
@@ -187,7 +239,10 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     private val swPrev = HashMap<Int, Boolean>()
     private class Dock(val a: Part, val b: Part, val joint: Joint, val group: Int, val strength: Float)
     private val docks = ArrayList<Dock>()
+    fun dockCount() = docks.size
     private val fuse = HashMap<Int, Float>()
+    private val railEdges = ArrayList<FloatArray>() // x1,y1,x2,y2 мировые, до init
+    private val conveyors = ArrayList<Conveyor>() // объявлено до init: используется при постройке
     private val chuteOpen = HashMap<Int, Float>()
     private val chuteAng = HashMap<Int, Float>()
     private val spent = HashSet<Int>()
@@ -211,6 +266,21 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     val capacity = HashMap<Int, Float>()
     /** Интенсивность работы двигателя 0..1 (для анимации). */
     val powered = HashMap<Int, Float>()
+    /** Максимальная мгновенная мощность источника и уже отданная энергия за текущий шаг. */
+    private val sourceOutputRate = HashMap<Int, Float>()
+    private val drillOre = HashMap<Int, Float>()
+    private val printerOre = HashMap<Int, Float>()
+    private val printerProgress = HashMap<Int, Float>()
+    private val depletedOreDeposits = HashMap<String, Float>()
+    private val sourceDrawn = HashMap<Int, Float>()
+    /** Энергетический бюджет источника на шаг и общая доля мощности для всех его потребителей. */
+    private val sourceBudget = HashMap<Int, Float>()
+    private val powerBudgetFraction = HashMap<Int, Float>()
+    val celestialBodies = ArrayList<CelestialBody>()
+    /** [left, right, y] для отрисовки физических стартовых площадок. */
+    val launchPlatforms = ArrayList<FloatArray>()
+    /** Площадки, приваренные к вращающимся планетам: body + локальные границы X и высота. */
+    private val movingLaunchPlatforms = ArrayList<Triple<Body, FloatArray, FloatArray>>()
 
     // ---- повреждения ----
     val hp = HashMap<Int, Float>()
@@ -219,6 +289,9 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     val detached = HashSet<Int>()
     val brokenLinks = HashSet<Int>()
     val debris = ArrayList<Debris>()
+    val wreckage = ArrayList<Wreckage>()
+    private val vehicles = ArrayList<Set<Int>>()
+    private var focusedVehicleIndex = 0
     private val pendingDmg = HashMap<Int, Float>()
     private val pendingDv = HashMap<Int, Float>()
     private var dirty = false
@@ -241,8 +314,13 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     var time = 0f
     var startX = 0f
     private var acc = 0f
+    /** Ускорение хода миссии. Меняется только между кадрами, физический шаг остаётся фиксированным. */
+    var timeScale: Float = 1f
+        set(value) { field = value.coerceIn(0.25f, 8f) }
     /** сдвиг всей машины по x, чтобы центр постройки стоял на стартовой площадке */
     private var dx = 0f
+    /** Детали последнего запущенного аппарата: камера и скорость ориентируются на него. */
+    private var focusPartIds: Set<Int> = emptySet()
 
     // для плавной отрисовки: состояние на предыдущем шаге и доля до следующего
     private val prevPos = HashMap<Int, Vec2>()
@@ -251,18 +329,24 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         private set
 
     init {
+        if (d.map == Terrain.SPACE_MAP) {
+            buildCelestialBodies()
+            dx = celestialBodies.firstOrNull { it.name == "Земля" }?.x ?: 0f
+        } else buildLocalSun()
         buildGround()
         buildStructs()
-        // нижняя точка машины ставится на землю
-        // Машина появляется ровно там, где построена (координаты постройки = координаты мира).
-        // Поднимаем её только если какая-то деталь оказалась бы внутри земли.
+        // Стартовая площадка: горизонтальная опора под первым аппаратом.
         var lift = 0f
-        for (p in d.parts) {
-            val r = p.radius()
-            var gh = Terrain.height(p.gx.toFloat(), d.hills, d.map)
-            gh = max(gh, Terrain.height(p.gx - r, d.hills, d.map))
-            gh = max(gh, Terrain.height(p.gx + r, d.hills, d.map))
-            lift = max(lift, gh + 0.03f - (p.gy - r))
+        if (d.parts.isNotEmpty()) {
+            val minX = d.parts.filter { !it.type.isStatic() }.minOfOrNull { it.gx - it.radius() } ?: 0f
+            val maxX = d.parts.filter { !it.type.isStatic() }.maxOfOrNull { it.gx + it.radius() } ?: 1f
+            val platformY = if (d.map == Terrain.SPACE_MAP)
+                createSpaceLaunchPlatform(minX - 2f, maxX + 2f)
+            else createLaunchPlatform(minX - 2f, maxX + 2f)
+            for (p in d.parts) {
+                if (p.type.isStatic()) continue
+                lift = max(lift, platformY + 0.03f - (p.gy - p.radius()))
+            }
         }
         computeCars()
         buildBodies(lift)
@@ -277,20 +361,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             if (p.type != PartType.DOCK) continue
             if (d.parts.any { it.type == PartType.DOCK && it !== p && abs(it.gx - p.gx) + abs(it.gy - p.gy) == 1 }) gDock[grp(p)] = true
         }
-        for (p in d.parts) {
-            val h = p.get("hp")
-            hp[p.id] = h
-            maxHp[p.id] = h
-            if (p.type == PartType.ROCKET) {
-                fuel[p.id] = p.get("burn"); capacity[p.id] = p.get("burn")
-            } else if (p.type == PartType.LAUNCHER) {
-                fuel[p.id] = p.get("ammo").roundToInt().toFloat(); capacity[p.id] = fuel[p.id]!!
-            } else if (p.type == PartType.TANK) {
-                fuel[p.id] = p.get("capacity"); capacity[p.id] = p.get("capacity")
-            } else if (p.type == PartType.BATTERY) {
-                charge[p.id] = p.get("capacity"); capacity[p.id] = p.get("capacity")
-            }
-        }
+        for (p in d.parts) initializePartState(p)
         for (l in d.links) {
             val a = d.part(l.a) ?: continue
             val b = d.part(l.b) ?: continue
@@ -309,16 +380,865 @@ class Sim(val d: Design, val needControl: Boolean = true) {
                 for (i in 0 until impulse.count) sum += impulse.normalImpulses[i]
                 hit(contact.fixtureA, sum)
                 hit(contact.fixtureB, sum)
+                touchNote(contact.fixtureA, contact.fixtureB, sum)
+                touchNote(contact.fixtureB, contact.fixtureA, sum)
+                toolHit(contact.fixtureA, contact.fixtureB, contact, sum)
+                toolHit(contact.fixtureB, contact.fixtureA, contact, sum)
                 (contact.fixtureA.userData as? SBox)?.let { if (it.tnt && sum > 6f) it.boom = true }
                 (contact.fixtureB.userData as? SBox)?.let { if (it.tnt && sum > 6f) it.boom = true }
             }
         })
+        updateCity(true)
+        focusPartIds = d.parts.map { it.id }.toSet()
+        vehicles.clear()
+        vehicles.add(focusPartIds)
+        focusedVehicleIndex = 0
         startX = center().x
+    }
+
+    /**
+     * Добавляет новую конструкцию в уже работающий физический мир.
+     * Существующие тела и их состояние не пересоздаются. Новая конструкция
+     * размещается правее предыдущих чертёжных координат, чтобы сеточные связи
+     * и поиск крепления колёс не спутали два аппарата.
+     */
+    fun addVehicle(source: Design, spawnAt: Vec2? = null, inheritVelocityFrom: Part? = null): Boolean {
+        if (source.parts.isEmpty()) return false
+        val incoming = source.expandForSim()
+        val minX = incoming.parts.minOfOrNull { it.gx } ?: return false
+        val maxX = d.parts.maxOfOrNull { it.gx } ?: (minX - 12)
+        // В космосе все аппараты стартуют с одной физической площадки Земли;
+        // горизонтальное смещение допустимо только на обычных плоских картах.
+        val sourceCenterX = (incoming.parts.minOfOrNull { it.gx }!! + incoming.parts.maxOfOrNull { it.gx }!!) * 0.5f
+        val sourceCenterY = (incoming.parts.minOfOrNull { it.gy }!! + incoming.parts.maxOfOrNull { it.gy }!!) * 0.5f
+        val offsetX = when {
+            spawnAt != null -> (spawnAt.x - dx - sourceCenterX).roundToInt().toFloat()
+            d.map == Terrain.SPACE_MAP -> 0f
+            else -> maxX + 12 - minX
+        }
+        val offsetY = if (spawnAt != null) (spawnAt.y - sourceCenterY).roundToInt() else 0
+
+        var nextId = maxOf(
+            d.parts.maxOfOrNull { it.id } ?: 0,
+            d.links.maxOfOrNull { it.id } ?: 0,
+            d.structs.maxOfOrNull { it.id } ?: 0
+        ) + 1
+        val partIds = HashMap<Int, Int>()
+        for (p in incoming.parts) partIds[p.id] = nextId++
+        val linkIds = HashMap<Int, Int>()
+        for (l in incoming.links) linkIds[l.id] = nextId++
+
+        val newParts = ArrayList<Part>(incoming.parts.size)
+        for (old in incoming.parts) {
+            val p = Part(partIds[old.id]!!, old.type, old.gx + offsetX.toInt(), old.gy + offsetY)
+            p.p.putAll(old.p)
+            p.rot = old.rot
+            p.chip = old.chip
+            p.blueprintJson = old.blueprintJson
+            newParts.add(p)
+        }
+        val newLinks = ArrayList<Link>(incoming.links.size)
+        for (old in incoming.links) {
+            val a = partIds[old.a] ?: continue
+            val b = partIds[old.b] ?: continue
+            val l = Link(linkIds[old.id]!!, old.type, a, b)
+            l.p.putAll(old.p)
+            newLinks.add(l)
+        }
+        d.parts.addAll(newParts)
+        d.links.addAll(newLinks)
+        for ((oldVirtual, oldOwner) in incoming.virtualOwner) {
+            val virtual = partIds[oldVirtual] ?: continue
+            val owner = partIds[oldOwner] ?: continue
+            d.virtualOwner[virtual] = owner
+        }
+
+        // Пересчитываем группы столкновений. Старые тела остаются на месте,
+        // меняются только фильтры их fixtures, чтобы каждая машина имела свою группу.
+        computeCars(newParts)
+        for (p in d.parts) {
+            val f = partFixture[p.id] ?: continue
+            val filter = Filter()
+            filter.groupIndex = carGroup[p.id] ?: -1
+            f.filterData = filter
+        }
+
+        var lift = 0f
+        if (spawnAt == null) run {
+            val minX = newParts.filter { !it.type.isStatic() }.minOfOrNull { it.gx - it.radius() } ?: offsetX.toFloat()
+            val maxX = newParts.filter { !it.type.isStatic() }.maxOfOrNull { it.gx + it.radius() } ?: (offsetX.toFloat() + 1f)
+            val platformY = if (d.map == Terrain.SPACE_MAP)
+                createSpaceLaunchPlatform(minX - 2f, maxX + 2f)
+            else createLaunchPlatform(minX - 2f, maxX + 2f)
+            for (p in newParts) {
+                if (p.type.isStatic()) continue
+                lift = max(lift, platformY + 0.03f - (p.gy - p.radius()))
+            }
+        }
+        if (d.map == Terrain.SPACE_MAP) {
+            dx = celestialBodies.firstOrNull { it.name == "Земля" }?.x ?: dx
+        }
+        buildBodies(if (spawnAt != null) 0f else lift, newParts)
+        if (spawnAt != null) {
+            val velocity = inheritVelocityFrom?.let { partBody[it.id]?.linearVelocity }
+            for (p in newParts) partBody[p.id]?.let { body ->
+                if (velocity != null) body.linearVelocity.set(velocity)
+                else celestialBodies.firstOrNull { it.name == "Земля" }?.body?.linearVelocity?.let { body.linearVelocity.set(it) }
+            }
+        }
+        for (p in newParts) initializePartState(p)
+        for (l in newLinks) {
+            val a = d.part(l.a) ?: continue
+            val b = d.part(l.b) ?: continue
+            linkLen[l.id] = partDist(a, b)
+        }
+        for (a in newParts) {
+            if (a.type != PartType.DOCK) continue
+            if (newParts.any { it.type == PartType.DOCK && it !== a && abs(it.gx - a.gx) + abs(it.gy - a.gy) == 1 }) {
+                gDock[grp(a)] = true
+            }
+        }
+        refreshCarGroups()
+        rewire()
+        for (p in newParts) {
+            if (p.id in d.virtualOwner) continue
+            prevPos[p.id] = partPos(p)
+            prevAng[p.id] = partAngle(p)
+        }
+        focusPartIds = newParts.map { it.id }.toSet()
+        vehicles.add(focusPartIds)
+        focusedVehicleIndex = vehicles.lastIndex
+        startX = center().x
+        return true
+    }
+
+    private fun initializePartState(p: Part) {
+        val h = if (p.type.isStatic()) 1000f else p.get("hp")
+        hp[p.id] = h
+        maxHp[p.id] = h
+        when (p.type) {
+            PartType.ROCKET -> { fuel[p.id] = p.get("burn"); capacity[p.id] = p.get("burn") }
+            PartType.LAUNCHER -> { fuel[p.id] = p.get("ammo").roundToInt().toFloat(); capacity[p.id] = fuel[p.id]!! }
+            PartType.TANK -> { fuel[p.id] = p.get("capacity"); capacity[p.id] = p.get("capacity") }
+            PartType.BATTERY -> { charge[p.id] = p.get("capacity"); capacity[p.id] = p.get("capacity"); sourceOutputRate[p.id] = 8f }
+            PartType.RTG, PartType.SOLAR -> {
+                charge[p.id] = 0f // генератор не стартует с уже накопленной энергией
+                capacity[p.id] = p.get("capacity")
+                sourceOutputRate[p.id] = 0f
+            }
+            else -> Unit
+        }
+    }
+
+    fun industryReadout(): String? {
+        val printer = d.parts.firstOrNull { it.type == PartType.BLUEPRINT_PRINTER && it.id !in dead } ?: return null
+        if (printer.blueprintJson.isNullOrBlank()) return "Генератор чертежей: чертёж не выбран"
+        val source = try { Design().also { it.fromJson(printer.blueprintJson!!) } } catch (_: Exception) { return "Генератор чертежей: ошибка чертежа" }
+        val total = source.parts.filter { it.id !in source.virtualOwner }.sumOf { blueprintPartCost(it.type).toDouble() }.toFloat() +
+            source.links.sumOf { blueprintLinkCost(it.type).toDouble() }.toFloat()
+        val done = printerProgress[printer.id] ?: 0f
+        val ore = printerOre[printer.id] ?: 0f
+        return "Сборка: ${(done / total.coerceAtLeast(0.001f) * 100f).toInt().coerceIn(0, 100)}% · руда ${ore.toInt()} · цена ${total.toInt()} ед."
+    }
+
+    fun focusedParts(): List<Part> = d.parts.filter { it.id in focusPartIds }
+    fun focusedLinks(): List<Link> = d.links.filter { it.a in focusPartIds && it.b in focusPartIds }
+
+    fun vehicleCount(): Int = vehicles.size
+    fun focusedVehicleNumber(): Int = if (vehicles.isEmpty()) 0 else focusedVehicleIndex + 1
+
+    fun vehicleCenters(): List<Vec2> = vehicles.map { ids ->
+        var x = 0f; var y = 0f; var n = 0
+        for (p in d.parts) {
+            if (p.id !in ids || p.id in dead || p.type.isStatic() || p.id in d.virtualOwner) continue
+            val q = partPos(p); x += q.x; y += q.y; n++
+        }
+        if (n == 0) {
+            for (w in wreckage) if (w.part.id in ids) { x += w.body.position.x; y += w.body.position.y; n++ }
+        }
+        if (n > 0) Vec2(x / n, y / n) else Vec2(0f, 0f)
+    }
+
+    fun cycleVehicle(step: Int): Int {
+        if (vehicles.isEmpty()) return 0
+        focusedVehicleIndex = (focusedVehicleIndex + step % vehicles.size + vehicles.size) % vehicles.size
+        focusPartIds = vehicles[focusedVehicleIndex]
+        val c = vehicleCenters().getOrNull(focusedVehicleIndex) ?: center()
+        lastCenter = Vec2(c.x, c.y)
+        lastCenterI = Vec2(c.x, c.y)
+        startX = c.x
+        clearManualInputs()
+        return focusedVehicleNumber()
+    }
+
+    fun focusedVehicleCenter(): Vec2 = centerI()
+
+    fun focusedFuel(): Pair<Float, Float> = totalFocused(fuel, setOf(PartType.TANK, PartType.ROCKET, PartType.LAUNCHER))
+    fun focusedCharge(): Pair<Float, Float> = totalFocused(charge, setOf(PartType.BATTERY, PartType.RTG, PartType.SOLAR))
+
+    private fun totalFocused(values: HashMap<Int, Float>, types: Set<PartType>): Pair<Float, Float> {
+        var current = 0f; var cap = 0f
+        for (p in d.parts) {
+            if (p.id !in focusPartIds || p.type !in types) continue
+            current += values[p.id] ?: 0f
+            cap += capacity[p.id] ?: 0f
+        }
+        return Pair(current, cap)
+    }
+
+    private fun totalForPart(part: Part, values: HashMap<Int, Float>, types: Set<PartType>): Pair<Float, Float> {
+        val ids = vehicles.firstOrNull { part.id in it } ?: focusPartIds
+        var current = 0f; var cap = 0f
+        for (p in d.parts) {
+            if (p.id !in ids || p.type !in types) continue
+            current += values[p.id] ?: 0f
+            cap += capacity[p.id] ?: 0f
+        }
+        return Pair(current, cap)
+    }
+
+    /** Отпускает удерживаемые кнопки панели при переходе в редактор. */
+    fun clearManualInputs() {
+        gThrottle.fill(0f)
+        gServo.fill(0f)
+        gBoost.fill(false)
+        gFire.fill(false)
+        gDet.fill(false)
+        gChute.fill(false)
+        gPiston.fill(0f)
+        gMagnet.fill(false)
+        gTimer.fill(false)
+        gSwitch.fill(false)
+        gGyro.fill(true)
+        gDock.fill(false)
+        brake = false
     }
 
     // ---------------- построение ----------------
 
+    private val touchGnd = HashMap<Int, Float>()
+    private val touchCar = HashMap<Int, Float>()
+
+    /** Запоминает силу касания датчика касаний (Н) отдельно для земли/построек и для чужих машин. */
+    private fun touchNote(f: Fixture, o: Fixture, imp: Float) {
+        val p = f.userData as? Part ?: return
+        if (p.type != PartType.TOUCHSENSOR) return
+        val ou = o.userData
+        val car: Boolean
+        if (ou is Part) {
+            if (carGroup[ou.id] == carGroup[p.id]) return
+            car = true
+        } else if (ou is Proj) return else car = false
+        val m = if (car) touchCar else touchGnd
+        m[p.id] = max(m[p.id] ?: 0f, imp / DT)
+    }
+
+    private val wm = WorldManifold()
+
+    /** Шипы и пила (f) ранят деталь другой машины (o): урон копится и применяется после шага. */
+    private fun toolHit(f: Fixture, o: Fixture, contact: Contact, imp: Float) {
+        if (d.damage <= 0f) return
+        val p = f.userData as? Part ?: return
+        if (p.type != PartType.SPIKE && p.type != PartType.SAW) return
+        if (p.id in dead) return
+        val q = o.userData as? Part ?: return
+        if (q.id in dead || q.type.isStatic() || carGroup[q.id] == carGroup[p.id]) return
+        val k: Float
+        if (p.type == PartType.SPIKE) {
+            contact.getWorldManifold(wm)
+            val nx = if (contact.fixtureA === f) wm.normal.x else -wm.normal.x
+            val ny = if (contact.fixtureA === f) wm.normal.y else -wm.normal.y
+            var dx = 0f
+            var dy = 1f
+            repeat(((p.rot % 4) + 4) % 4) { val t = dx; dx = -dy; dy = t }
+            val wd = f.body.getWorldVector(Vec2(dx, dy))
+            if (nx * wd.x + ny * wd.y < 0.35f) return
+            k = p.get("dmg") * DT * min(1f, 0.25f + imp * 0.05f)
+        } else {
+            val pw = powered[p.id] ?: 0f
+            if (pw < 0.05f) return
+            k = p.get("dmg") * DT * min(1f, pw)
+        }
+        pendingDmg[q.id] = (pendingDmg[q.id] ?: 0f) + k
+    }
+
+    /** Нормаль солнечной панели/паруса с учётом поворота корпуса и настройки наклона. */
+    private fun faceVec(p: Part, body: Body): Vec2 {
+        val angle = body.angle + (90f + p.dirDeg() + p.get("tilt")) * RAD
+        return Vec2(cos(angle), sin(angle))
+    }
+
+    private fun sunBody(): CelestialBody? = celestialBodies.firstOrNull { it.name == "Солнце" }
+
+    /** Доля освещения панели: направление на физическое Солнце, обратный квадрат расстояния и затенение. */
+    private fun sunLight(p: Part, body: Body, n: Vec2): Float {
+        val sun = sunBody()
+        // Нет физического Солнца — нет и освещения. Никакого невидимого
+        // экранного источника света или условного направления больше нет.
+        if (sun == null) return 0f
+        val c0 = body.getWorldPoint(partLocal[p.id]!!)
+        val dx = sun.x - c0.x
+        val dy = sun.y - c0.y
+        val dist2 = dx * dx + dy * dy
+        if (dist2 <= sun.radius * sun.radius) return 0f
+        val inv = 1f / kotlin.math.sqrt(dist2)
+        val dir = Vec2(dx * inv, dy * inv)
+        val cs = n.x * dir.x + n.y * dir.y
+        if (cs <= 0.02f) return 0f
+        val end = Vec2(sun.x - dir.x * (sun.radius + 0.15f), sun.y - dir.y * (sun.radius + 0.15f))
+        var blocked = false
+        world.raycast(object : RayCastCallback {
+            override fun reportFixture(f: Fixture, point: Vec2, normal: Vec2, fraction: Float): Float {
+                val ud = f.userData
+                if (f.isSensor || ud is Proj || ud == "wall" || (ud is Part && ud.id == p.id)) return -1f
+                blocked = true
+                return 0f
+            }
+        }, c0, end)
+        if (blocked) return 0f
+        val distanceFactor = (10000f / dist2).coerceIn(0.01f, 1f)
+        return (cs * distanceFactor).coerceIn(0f, 1f)
+    }
+
+    /** Мощность источника распределяется пропорционально спросу всех подключённых потребителей. */
+    private fun drawCharge(sup: Int, cost: Float): Float {
+        if (cost <= 1e-9f) return 1f
+        val have = charge[sup] ?: 0f
+        val fraction = powerBudgetFraction[sup] ?: 1f
+        val budget = sourceBudget[sup] ?: min(have, (sourceOutputRate[sup] ?: 8f) * DT)
+        val remaining = max(0f, budget - (sourceDrawn[sup] ?: 0f))
+        val allocated = cost * fraction
+        val got = min(have, min(allocated, remaining))
+        charge[sup] = have - got
+        sourceDrawn[sup] = (sourceDrawn[sup] ?: 0f) + got
+        return got / cost
+    }
+
+    /** Рассчитывает суммарный спрос до включения потребителей, чтобы моторы не забирали всё первыми. */
+    private fun preparePowerBudget(dt: Float) {
+        val demand = HashMap<Int, Float>()
+        fun addDemand(p: Part, type: LinkType, cost: Float) {
+            if (p.id in dead || cost <= 1e-9f) return
+            val source = supplyFor(p, type, charge)
+            if (source >= 0) demand[source] = (demand[source] ?: 0f) + cost
+        }
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            when (p.type) {
+                PartType.MOTOR, PartType.AUTOWHEEL, PartType.RAILAUTO, PartType.HUBMOTOR -> {
+                    val throttle = thrOf(p)
+                    if (abs(throttle) > 0.01f)
+                        addDemand(p, LinkType.WIRE, p.get("rate") * (p.get("power") / 60f) * abs(throttle) * dt)
+                }
+                PartType.PROPELLER -> {
+                    val throttle = thrOf(p)
+                    if (abs(throttle) > 0.01f)
+                        addDemand(p, LinkType.WIRE, p.get("rate") * (p.get("thrust") / 60f) * abs(throttle) * dt)
+                }
+                PartType.SAW -> {
+                    val throttle = thrOf(p)
+                    if (abs(throttle) > 0.01f)
+                        addDemand(p, LinkType.WIRE, p.get("rate") * abs(throttle) * dt)
+                }
+                PartType.MAGNET -> {
+                    val throttle = sigOn[p.id]?.let { if (abs(it) < 0.01f) 0.01f else it }
+                        ?: if (drv(p.id) && manualControl(p.id) && gMagnet[grp(p)]) 1f else 0f
+                    if (abs(throttle) > 0.01f)
+                        addDemand(p, LinkType.WIRE, p.get("rate") * abs(throttle) * dt)
+                }
+                else -> Unit
+            }
+        }
+        if (d.map == Terrain.SPACE_MAP) for (printer in d.parts) {
+            if (printer.type != PartType.BLUEPRINT_PRINTER || printer.id in dead || printer.blueprintJson.isNullOrBlank()) continue
+            if (partBody[printer.id] == null) continue
+            val printerPos = partPos(printer)
+            val target = nearestCelestial(printerPos.x, printerPos.y) ?: continue
+            if (!target.hasSolidSurface) continue
+            val onSurface = hypot(printerPos.x - target.x, printerPos.y - target.y) - target.radius < 2.5f
+            if (!onSurface) continue
+            val isHome = target.name == "Земля"
+            if (isHome || (printerOre[printer.id] ?: 0f) > 0.0001f) addDemand(printer, LinkType.WIRE, printer.get("rate") * dt)
+        }
+        sourceBudget.clear()
+        powerBudgetFraction.clear()
+        for ((source, totalDemand) in demand) {
+            val have = charge[source] ?: 0f
+            val output = (sourceOutputRate[source] ?: 8f) * dt
+            val budget = min(have, output)
+            sourceBudget[source] = budget
+            powerBudgetFraction[source] = if (totalDemand > 1e-9f) (budget / totalDemand).coerceIn(0f, 1f) else 1f
+        }
+    }
+
+    private fun nearestCelestial(x: Float, y: Float): CelestialBody? = celestialBodies.minByOrNull {
+        hypot(x - it.x, y - it.y) - it.radius
+    }
+
+    private fun oreSector(body: CelestialBody, angle: Float): String {
+        val sector = (((angle + Math.PI.toFloat()) / (2f * Math.PI.toFloat())) * 24f).toInt().coerceIn(0, 23)
+        return "${body.name}:$sector"
+    }
+
+    fun oreDepositVisible(body: CelestialBody, angle: Float): Boolean = hasOreDeposit(body, angle)
+
+    private fun hasOreDeposit(body: CelestialBody, angle: Float): Boolean {
+        if (body.name == "Земля" || body.name == "Солнце" || !body.hasSolidSurface) return false
+        val sector = oreSector(body, angle)
+        val index = sector.substringAfter(':').toInt()
+        return ((index * 17 + body.name.hashCode()) and 3) == 0 && (depletedOreDeposits[sector] ?: 120f) > 0.01f
+    }
+
+    private fun orientBlueprintForSurface(source: Design, outwardAngle: Float): Design {
+        // В чертеже +Y считается продольной осью ракеты; поворачиваем его к местной вертикали.
+        val turns = kotlin.math.round((outwardAngle - Math.PI.toFloat() * 0.5f) / (Math.PI.toFloat() * 0.5f)).toInt().mod(4)
+        if (turns == 0) return source
+        val result = Design().also { it.fromJson(source.toJson()) }
+        val cx = (result.parts.minOfOrNull { it.gx }!! + result.parts.maxOfOrNull { it.gx }!!) * 0.5f
+        val cy = (result.parts.minOfOrNull { it.gy }!! + result.parts.maxOfOrNull { it.gy }!!) * 0.5f
+        for (part in result.parts) {
+            val x = part.gx - cx
+            val y = part.gy - cy
+            val rx: Float
+            val ry: Float
+            when (turns) {
+                1 -> { rx = -y; ry = x }
+                2 -> { rx = -x; ry = -y }
+                else -> { rx = y; ry = -x }
+            }
+            part.gx = rx.roundToInt()
+            part.gy = ry.roundToInt()
+            part.rot = (part.rot + turns).mod(4)
+        }
+        val minX = result.parts.minOf { it.gx }
+        val minY = result.parts.minOf { it.gy }
+        for (part in result.parts) { part.gx -= minX; part.gy -= minY }
+        return result
+    }
+
+    private fun blueprintSpawnPoint(source: Design, printer: Part, printerPos: Vec2, planet: CelestialBody): Vec2? {
+        val cx = (source.parts.minOfOrNull { it.gx }!! + source.parts.maxOfOrNull { it.gx }!!) * 0.5f
+        val cy = (source.parts.minOfOrNull { it.gy }!! + source.parts.maxOfOrNull { it.gy }!!) * 0.5f
+        val extent = source.parts.filter { it.id !in source.virtualOwner }.maxOfOrNull {
+            hypot(it.gx - cx, it.gy - cy).toFloat() + it.radius()
+        } ?: return null
+        val dxp = printerPos.x - planet.x
+        val dyp = printerPos.y - planet.y
+        val radial = hypot(dxp, dyp).toFloat().coerceAtLeast(0.001f)
+        val nx = dxp / radial
+        val ny = dyp / radial
+        val distance = extent + 2.0f
+        val candidate = Vec2(printerPos.x + nx * distance, printerPos.y + ny * distance)
+        // Вся конструкция должна оказаться над поверхностью, а не пересекать грунт.
+        if (hypot(candidate.x - planet.x, candidate.y - planet.y).toFloat() - extent < planet.radius + 0.45f) return null
+        // Проверяем свободное место относительно уже существующих деталей и обломков.
+        for (other in d.parts) {
+            if (other.id == printer.id || other.id in dead || other.type.isStatic() || other.id in d.virtualOwner) continue
+            val ob = partBody[other.id] ?: continue
+            val op = ob.getWorldPoint(partLocal[other.id] ?: Vec2())
+            val minDistance = extent + other.radius() + 0.65f
+            if (hypot(op.x - candidate.x, op.y - candidate.y).toFloat() < minDistance) return null
+        }
+        for (wreck in wreckage) {
+            val wp = wreck.body.position
+            if (hypot(wp.x - candidate.x, wp.y - candidate.y).toFloat() < extent + wreck.part.radius() + 0.65f) return null
+        }
+        return candidate
+    }
+
+    /** Добыча, передача руды и автоматическая сборка выбранного чертежа. */
+    private fun updateResourceIndustry(dt: Float) {
+        if (d.map != Terrain.SPACE_MAP) return
+        // Бур добывает только при контакте с залежью и направлении рабочего конца в грунт.
+        for (drill in d.parts) {
+            if (drill.type != PartType.DRILL || drill.id in dead) continue
+            val body = partBody[drill.id] ?: continue
+            val drillPos = partPos(drill)
+            val planet = nearestCelestial(drillPos.x, drillPos.y) ?: continue
+            if (planet.name == "Земля" || planet.name == "Солнце") continue
+            val dxp = drillPos.x - planet.x
+            val dyp = drillPos.y - planet.y
+            val dist = hypot(dxp, dyp).toFloat()
+            if (dist - planet.radius > 1.15f) continue
+            val angle = kotlin.math.atan2(dyp, dxp).toFloat()
+            if (!hasOreDeposit(planet, angle)) continue
+            val drillAngle = partAngle(drill) + drill.dirDeg() * RAD
+            val inwardX = -dxp / dist.coerceAtLeast(0.001f)
+            val inwardY = -dyp / dist.coerceAtLeast(0.001f)
+            if (cos(drillAngle) * inwardX + sin(drillAngle) * inwardY < 0.35f) continue
+            val key = oreSector(planet, angle)
+            val remaining = depletedOreDeposits[key] ?: 120f
+            val mined = min(remaining, drill.get("rate") * dt)
+            if (mined > 0f) {
+                drillOre[drill.id] = (drillOre[drill.id] ?: 0f) + mined
+                depletedOreDeposits[key] = remaining - mined
+            }
+        }
+        // Конвейер — логическая ресурсная связь, не физический трос.
+        for (link in d.links) {
+            if (link.type != LinkType.CONVEYOR || link.id in brokenLinks) continue
+            val drill = d.part(link.a) ?: continue
+            val printer = d.part(link.b) ?: continue
+            if (drill.type != PartType.DRILL || printer.type != PartType.BLUEPRINT_PRINTER) continue
+            if (drill.id in dead || printer.id in dead) continue
+            val available = drillOre[drill.id] ?: 0f
+            val moved = min(available, link.get("rate") * dt)
+            if (moved > 0f) {
+                drillOre[drill.id] = available - moved
+                printerOre[printer.id] = (printerOre[printer.id] ?: 0f) + moved
+            }
+        }
+        for (printer in d.parts) {
+            if (printer.type != PartType.BLUEPRINT_PRINTER || printer.id in dead) continue
+            val json = printer.blueprintJson ?: continue
+            powered[printer.id] = 0f
+            if (partBody[printer.id] == null) continue
+            val printerPos = partPos(printer)
+            val planet = nearestCelestial(printerPos.x, printerPos.y) ?: continue
+            if (!planet.hasSolidSurface) continue
+            val radial = hypot(printerPos.x - planet.x, printerPos.y - planet.y).toFloat()
+            if (radial - planet.radius > 2.5f) continue
+            val home = planet.name == "Земля"
+            val parsed = try { Design().also { it.fromJson(json) } } catch (_: Exception) { continue }
+            if (parsed.parts.isEmpty()) continue
+            val outwardAngle = kotlin.math.atan2(printerPos.y - planet.y, printerPos.x - planet.x).toFloat()
+            val source = orientBlueprintForSurface(parsed, outwardAngle)
+            val buildCost = source.parts.filter { it.id !in source.virtualOwner }
+                .sumOf { blueprintPartCost(it.type).toDouble() }.toFloat() +
+                source.links.sumOf { blueprintLinkCost(it.type).toDouble() }.toFloat()
+            if (buildCost <= 0f) continue
+            val spawn = blueprintSpawnPoint(source, printer, printerPos, planet) ?: continue
+            val rate = printer.get("rate")
+            val power = supplyFor(printer, LinkType.WIRE, charge)
+            if (power < 0) continue
+            var work = rate * dt
+            if (!home) work = min(work, printerOre[printer.id] ?: 0f)
+            if (work <= 0.000001f) continue
+            val energyFraction = drawCharge(power, work).coerceIn(0f, 1f)
+            val actualWork = work * energyFraction
+            if (actualWork <= 0.000001f) continue
+            if (!home) printerOre[printer.id] = ((printerOre[printer.id] ?: 0f) - actualWork).coerceAtLeast(0f)
+            val progress = (printerProgress[printer.id] ?: 0f) + actualWork
+            printerProgress[printer.id] = progress
+            powered[printer.id] = 1f
+            if (progress < buildCost) continue
+            // Прогресс измеряется в условных единицах стоимости: дорогие детали требуют больше руды и энергии.
+            val previousFocus = focusPartIds
+            val previousVehicle = focusedVehicleIndex
+            if (addVehicle(source, spawn, printer)) {
+                focusPartIds = previousFocus
+                focusedVehicleIndex = previousVehicle.coerceIn(0, (vehicles.size - 1).coerceAtLeast(0))
+                printerProgress[printer.id] = 0f
+                say("Чертёж собран: ${source.parts.size} деталей, стоимость ${buildCost.toInt()} ед.")
+            } else printerProgress[printer.id] = (buildCost - 0.001f).coerceAtLeast(0f)
+        }
+    }
+
+    private fun regen(p: Part, amount: Float) {
+        charge[p.id] = min(capacity[p.id] ?: 0f, (charge[p.id] ?: 0f) + amount)
+    }
+
+    /** Обновление питания, солнечных панелей и электрических инструментов. */
+    private fun updateTools(dt: Float) {
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            if (p.type == PartType.RTG) {
+                val halfLife = 87.7f * 365.25f * 24f * 3600f
+                val rate = p.get("power") * kotlin.math.exp(-0.69314718f * time / halfLife)
+                sourceOutputRate[p.id] = rate
+                regen(p, rate * dt)
+                powered[p.id] = 1f
+                continue
+            }
+            if (p.type == PartType.SOLAR || p.type == PartType.SAIL) {
+                val body = partBody[p.id] ?: continue
+                val n = faceVec(p, body)
+                val light = sunLight(p, body, n)
+                powered[p.id] = light
+                if (p.type == PartType.SOLAR) {
+                    val generationRate = p.get("power") * light
+                    // Номинальная мощность задаёт предел отдачи накопленного заряда,
+                    // а освещённость отдельно ограничивает текущую выработку.
+                    sourceOutputRate[p.id] = p.get("power")
+                    regen(p, generationRate * dt)
+                }
+                else if (light > 0f) {
+                    val f = p.get("push") * p.get("area") * light * light // идеально отражающий парус: ~cos²
+                    body.isAwake = true
+                    body.applyForce(Vec2(-n.x * f, -n.y * f), body.getWorldPoint(partLocal[p.id]!!))
+                }
+                continue
+            }
+        }
+        preparePowerBudget(dt)
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            if (p.type == PartType.TV) { powered[p.id] = if (sg(p)) 1f else 0f; continue }
+            if (p.type != PartType.SAW && p.type != PartType.MAGNET) continue
+            val thr = if (p.type == PartType.MAGNET)
+                (sigOn[p.id]?.let { if (abs(it) < 0.01f) 0.01f else it } ?: if (drv(p.id) && manualControl(p.id) && gMagnet[grp(p)]) 1f else 0f)
+            else thrOf(p)
+            val sup = supplyFor(p, LinkType.WIRE, charge)
+            if (sup < 0 || abs(thr) < 0.01f) { powered[p.id] = 0f; continue }
+            val fr = drawCharge(sup, p.get("rate") * abs(thr) * dt)
+            powered[p.id] = min(1f, abs(thr)) * fr
+            if (fr < 0.01f) continue
+            if (p.type != PartType.MAGNET) continue
+            val body = partBody[p.id] ?: continue
+            val c0 = body.getWorldPoint(partLocal[p.id]!!)
+            val range = p.get("range")
+            val polP = if (p.get("pol") > 0.5f) 1 else 0
+            val allMode = p.get("target") > 0.5f
+            val mine = carGroup[p.id]
+            val strP = p.get("power") * powered[p.id]!!
+            fun curve(dist: Float): Float {
+                val fall = 1f - dist / range
+                return fall * sqrt(fall) * (if (dist < 1.3f) 2f else 1f)
+            }
+            // действует на каждую «магнитную» деталь отдельно: железо (каркас), другие магниты (по полярности)
+            for (q in d.parts) {
+                if (q.id == p.id || q.id in dead || q.type.isStatic() || carGroup[q.id] == mine) continue
+                val qb = partBody[q.id] ?: continue
+                val isMag = q.type == PartType.MAGNET
+                if (!isMag && !q.iron && !allMode) continue
+                // выключенный магнит с нейтральным сердечником ничего не притягивает и не притягивается
+                if (isMag && !allMode && (powered[q.id] ?: 0f) <= 0.05f && q.get("core") < 0.5f) continue
+                val qc = qb.getWorldPoint(partLocal[q.id]!!)
+                val ex = c0.x - qc.x
+                val ey = c0.y - qc.y
+                val dist = hypot(ex, ey).toFloat()
+                if (dist >= range || dist < 0.05f) continue
+                var str = strP
+                // знак: +1 тянет к p, -1 отталкивает от p
+                var sg2 = if (allMode && !q.iron && !isMag && polP == 1) -1f else 1f // железо притягивается любым знаком
+                val qOn = isMag && (powered[q.id] ?: 0f) > 0.05f
+                if (qOn) {
+                    // два включённых магнита: пару считаем один раз, сила — среднее геометрическое; одинаковые полюса отталкиваются
+                    if (q.id < p.id) continue
+                    val polQ = if (q.get("pol") > 0.5f) 1 else 0
+                    sg2 = if (polQ == polP) -1f else 1f
+                    str = sqrt(strP * q.get("power") * powered[q.id]!!)
+                    if (dist >= q.get("range")) continue
+                }
+                val f = str * curve(dist) * sg2
+                val fv = Vec2(ex / dist * f, ey / dist * f)
+                qb.isAwake = true
+                qb.applyForce(fv, qc)
+                body.applyForce(Vec2(-fv.x, -fv.y), c0)
+            }
+            if (allMode) {
+                // всё остальное (ящики, снаряды, обломки): тянем за центр тела
+                var b = world.bodyList
+                while (b != null) {
+                    val nb = b.next
+                    if (b.type == BodyType.DYNAMIC && b !== body && !hasPart(b)) {
+                        val wc = b.worldCenter
+                        val ex = c0.x - wc.x
+                        val ey = c0.y - wc.y
+                        val dist = hypot(ex, ey).toFloat()
+                        if (dist < range && dist > 0.05f) {
+                            val f = strP * curve(dist) * (if (polP == 1) -1f else 1f)
+                            val fv = Vec2(ex / dist * f, ey / dist * f)
+                            b.isAwake = true
+                            b.applyForce(fv, wc)
+                            body.applyForce(Vec2(-fv.x, -fv.y), c0)
+                        }
+                    }
+                    b = nb
+                }
+            }
+        }
+    }
+
+    private fun hasPart(b: Body): Boolean {
+        var fx = b.fixtureList
+        while (fx != null) { if (fx.userData is Part) return true; fx = fx.next }
+        return false
+    }
+
+    /** Физическое Солнце для обычных карт: свет и тени считаются по реальному телу. */
+    private fun buildLocalSun() {
+        val sun = CelestialBody("Солнце", 0.8f, 0xFFFFC928.toInt(), 0f, x = -8f, y = 9f)
+        celestialBodies.add(sun)
+        val bd = BodyDef().also { it.type = BodyType.STATIC; it.position.set(sun.x, sun.y) }
+        val b = world.createBody(bd)
+        val shape = CircleShape().also { it.m_radius = sun.radius }
+        val fd = FixtureDef().also { it.shape = shape; it.isSensor = false; it.friction = 0.9f; it.restitution = 0.05f; it.userData = sun }
+        b.createFixture(fd)
+        b.userData = sun
+        sun.body = b
+    }
+
+    /**
+     * Солнечная система с физическими орбитами.
+     * Планеты — динамические тела Box2D, а не кинематические спрайты:
+     * скорость задаётся по круговой орбите, дальнейшее движение определяет гравитация.
+     * Масштаб намеренно игровой, но расстояния уже не сжаты до размеров одного экрана.
+     */
+    private fun buildCelestialBodies() {
+        val sun = CelestialBody("Солнце", 14f, 0xFFFFC928.toInt(), 5000f, x = -100f, y = -8f)
+        val planets = listOf(
+            CelestialBody("Меркурий", 1.2f, 0xFF9E9E9E.toInt(), 2.5f, 28f, 0f, 0.55f),
+            CelestialBody("Венера", 2.6f, 0xFFD8B078.toInt(), 12f, 65f, 0f, -0.45f, atmosphereHeight = 8f, surfaceDensity = 65f, atmosphereScaleHeight = 2.2f),
+            // Земля — место старта. Масштаб радиуса согласован с площадкой.
+            CelestialBody("Земля", 3.6f, 0xFF2878D0.toInt(), 16f, 100f, 0f, 0f, 0f, -8f, atmosphereHeight = 7f, surfaceDensity = 1f, atmosphereScaleHeight = 1.8f),
+            CelestialBody("Луна", 0.95f, 0xFFBDBDBD.toInt(), 1.0f, 7.5f, 0f, 0.35f, orbitParentName = "Земля"),
+            CelestialBody("Марс", 2.2f, 0xFFB65B3A.toInt(), 3.5f, 160f, 0f, 0.8f, atmosphereHeight = 3.5f, surfaceDensity = 0.015f, atmosphereScaleHeight = 0.9f),
+            // У Юпитера нет твёрдой поверхности: видимая граница — верх облаков.
+            CelestialBody("Юпитер", 7.5f, 0xFFC69A72.toInt(), 180f, 280f, 0f, 2.35f, atmosphereHeight = 45f, surfaceDensity = 20f, atmosphereScaleHeight = 12f, hasSolidSurface = false)
+        )
+        celestialBodies.add(sun)
+        celestialBodies.addAll(planets)
+        for (c in celestialBodies) {
+            if (c.orbitRadius > 0f) {
+                val parent = c.orbitParentName?.let { name -> celestialBodies.firstOrNull { it.name == name } } ?: sun
+                c.x = parent.x + cos(c.phase) * c.orbitRadius
+                c.y = parent.y + sin(c.phase) * c.orbitRadius
+            }
+            val bd = BodyDef()
+            bd.type = if (c.orbitRadius > 0f) BodyType.DYNAMIC else BodyType.STATIC
+            bd.position.set(c.x, c.y)
+            bd.fixedRotation = true
+            bd.linearDamping = 0f
+            bd.angularDamping = 0f
+            val b = world.createBody(bd)
+            val shape = CircleShape().also { it.m_radius = c.radius }
+            val fd = FixtureDef().also {
+                it.shape = shape
+                it.density = if (c.orbitRadius > 0f) 10000f else 0f
+                it.friction = 0.85f
+                it.restitution = 0.02f
+                it.isSensor = !c.hasSolidSurface // газовый гигант не является твёрдой стеной
+                it.userData = c
+            }
+            b.createFixture(fd)
+            // Поверхность не идеально гладкая: добавляем 64 физические грани
+            // с небольшим детерминированным рельефом. Круглая основа остаётся
+            // внутри и не позволяет аппарату провалиться сквозь промежутки граней.
+            val segments = if (c.hasSolidSurface) 64 else 0
+            for (i in 0 until segments) {
+                val a0 = (i.toFloat() / segments) * (2f * Math.PI.toFloat())
+                val a1 = ((i + 1).toFloat() / segments) * (2f * Math.PI.toFloat())
+                val r0 = celestialSurfaceRadius(c, a0)
+                val r1 = celestialSurfaceRadius(c, a1)
+                val edge = EdgeShape()
+                edge.set(
+                    Vec2(cos(a0) * r0, sin(a0) * r0),
+                    Vec2(cos(a1) * r1, sin(a1) * r1)
+                )
+                val terrainFixture = FixtureDef().also {
+                    it.shape = edge
+                    it.friction = 1.0f
+                    it.restitution = 0.015f
+                    it.userData = c
+                }
+                b.createFixture(terrainFixture)
+            }
+            b.userData = c
+            c.body = b
+            if (c.orbitRadius > 0f) {
+                val parent = c.orbitParentName?.let { name -> celestialBodies.firstOrNull { it.name == name } } ?: sun
+                val orbitalSpeed = sqrt(parent.mu / c.orbitRadius)
+                val parentVelocity = parent.body?.linearVelocity ?: Vec2()
+                b.linearVelocity.set(parentVelocity.x - sin(c.phase) * orbitalSpeed, parentVelocity.y + cos(c.phase) * orbitalSpeed)
+            }
+        }
+    }
+
+    /** Синхронизируем координаты для света, карты и камеры с физическими телами. */
+    private fun updateCelestialPositions() {
+        for (c in celestialBodies) {
+            val b = c.body ?: continue
+            c.x = b.position.x
+            c.y = b.position.y
+        }
+    }
+
+    private fun applyCelestialGravity() {
+        val bodies = celestialBodies
+        var b = world.bodyList
+        while (b != null) {
+            if (b.type == BodyType.DYNAMIC && b.mass > 0f) {
+                // Планетные орбиты считаем вокруг неподвижного Солнца: взаимное
+                // притяжение планет на игровом масштабе вызывало хаотические
+                // сближения за несколько минут симуляции. Для аппаратов сохраняем
+                // гравитацию всех тел, включая планеты и спутники.
+                val celestialBody = b.userData as? CelestialBody
+                for (c in bodies) {
+                    if (celestialBody != null && c.name != "Солнце" && c.name != celestialBody.orbitParentName) continue
+                    val dx = c.x - b.position.x
+                    val dy = c.y - b.position.y
+                    val r2 = max(dx * dx + dy * dy, c.radius * c.radius)
+                    val accel = (c.mu / r2).coerceAtMost(35f)
+                    val inv = 1f / kotlin.math.sqrt(max(r2, 0.01f))
+                    b.applyForce(Vec2(dx * inv * accel * b.mass, dy * inv * accel * b.mass), b.worldCenter)
+                }
+            }
+            b = b.next
+        }
+    }
+
+    /** Стартовая площадка на Земле — отдельное физическое тело, приваренное к планете.
+     * Она движется вместе с Землёй, поэтому стартовый аппарат не остаётся в пустоте,
+     * пока планета уходит по орбите.
+     */
+    private fun createSpaceLaunchPlatform(left: Float, right: Float): Float {
+        // Каждому новому аппарату нужна площадка своей ширины: нельзя молча
+        // переиспользовать первую, иначе широкая ракета может появиться за её краем.
+        val earth = celestialBodies.firstOrNull { it.name == "Земля" } ?: return 0f
+        val earthBody = earth.body ?: return earth.y + earth.radius + 0.08f
+        val localLeft = min(left, right)
+        val localRight = max(left, right)
+        val localY = earth.radius + 0.08f
+        val bd = BodyDef().also {
+            it.type = BodyType.DYNAMIC
+            it.position.set(earthBody.position)
+            it.linearVelocity.set(earthBody.linearVelocity)
+            it.fixedRotation = true
+            it.linearDamping = 0f
+            it.angularDamping = 0f
+        }
+        val platform = world.createBody(bd)
+        val edge = EdgeShape()
+        edge.set(Vec2(localLeft, localY), Vec2(localRight, localY))
+        val fd = FixtureDef().also { it.shape = edge; it.friction = 1.1f; it.restitution = 0.02f }
+        platform.createFixture(fd)
+        val weld = WeldJointDef()
+        weld.initialize(earthBody, platform, earthBody.worldCenter)
+        weld.collideConnected = false
+        world.createJoint(weld)
+        val bounds = floatArrayOf(earth.x + localLeft, earth.x + localRight, earth.y + localY)
+        movingLaunchPlatforms.add(Triple(platform, bounds, floatArrayOf(localLeft, localRight, localY)))
+        launchPlatforms.add(bounds)
+        return bounds[2]
+    }
+
+    private fun updateMovingLaunchPlatforms() {
+        for ((body, bounds, local) in movingLaunchPlatforms) {
+            bounds[0] = body.position.x + local[0]
+            bounds[1] = body.position.x + local[1]
+            bounds[2] = body.position.y + local[2]
+        }
+    }
+
+    /** Создаёт физическую горизонтальную стартовую площадку под отдельный запуск. */
+    private fun createLaunchPlatform(left: Float, right: Float): Float {
+        val a = min(left, right)
+        val b = max(left, right)
+        var top = Terrain.GROUND
+        var x = a
+        while (x <= b) { top = max(top, Terrain.height(x, d.hills, d.map)); x += 0.5f }
+        val body = world.createBody(BodyDef())
+        val edge = EdgeShape()
+        edge.set(Vec2(a, top), Vec2(b, top))
+        val fd = FixtureDef().also { it.shape = edge; it.friction = 1.1f; it.restitution = 0.02f }
+        body.createFixture(fd)
+        launchPlatforms.add(floatArrayOf(a, b, top))
+        return top
+    }
+
     private fun buildGround() {
+        if (d.map == Terrain.SPACE_MAP) return
         val ground = world.createBody(BodyDef())
         var x = Terrain.WALL_X
         while (x < 1500f) {
@@ -335,10 +1255,177 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         val wd = FixtureDef()
         wd.shape = wall
         wd.friction = 0.5f
+        wd.userData = "wall" // невидимая стена карты не даёт тени
         ground.createFixture(wd)
     }
 
+    private class Conveyor(val body: Body, val speed: Float)
+
+    /** Лента конвейера: тела на ней разгоняются до скорости ленты (сила ограничена трением). */
+    private fun updateConveyors() {
+        if (conveyors.isEmpty()) return
+        val set = HashSet<Body>()
+        for (cv in conveyors) {
+            set.clear()
+            var ce = cv.body.contactList
+            while (ce != null) {
+                val o = ce.other
+                if (ce.contact.isTouching && o.type == BodyType.DYNAMIC) set.add(o)
+                ce = ce.next
+            }
+            for (o in set) {
+                o.isAwake = true
+                val dv = cv.speed - o.linearVelocity.x
+                val lim = o.mass * d.gravity * 1.3f
+                val f = (dv * o.mass * 8f).coerceIn(-lim, lim)
+                o.applyForce(Vec2(f, 0f), o.worldCenter)
+            }
+        }
+    }
+
+    // ---------------- сцепление рельсовых колёс с рельсами ----------------
+
+    /** Рельсовое колесо прижимается к рельсу с любой стороны, поэтому машина держится и под перевёрнутыми рельсами. */
+    private fun updateRailGrip() {
+        if (railEdges.isEmpty()) return
+        val wheels = d.parts.filter {
+            (it.type == PartType.RAILWHEEL || it.type == PartType.RAILAUTO) && it.id !in dead && it.id !in detached
+        }
+        if (wheels.isEmpty()) return
+        // сколько рельсовых колёс держит одно тело-хозяин
+        val grip = HashMap<Int, Pair<Part, Vec2>>()
+        val perHost = HashMap<Body, Int>()
+        for (w in wheels) {
+            val wb = partBody[w.id] ?: continue
+            val c = wb.position
+            val r = w.get("radius")
+            var best = 1e9f
+            var bx = 0f
+            var by = 0f
+            for (e in railEdges) {
+                val ex = e[2] - e[0]
+                val ey = e[3] - e[1]
+                val l2 = ex * ex + ey * ey
+                val t = if (l2 == 0f) 0f else (((c.x - e[0]) * ex + (c.y - e[1]) * ey) / l2).coerceIn(0f, 1f)
+                val qx = e[0] + t * ex
+                val qy = e[1] + t * ey
+                val dd = hypot(c.x - qx, c.y - qy).toFloat()
+                if (dd < best) { best = dd; bx = qx; by = qy }
+            }
+            if (best > r + 0.12f || best < 1e-4f) continue
+            grip[w.id] = Pair(w, Vec2((bx - c.x) / best, (by - c.y) / best)) // от колеса к рельсу
+            val host = wheelHost[w.id]?.let { partBody[it] }
+            if (host != null) perHost[host] = (perHost[host] ?: 0) + 1
+        }
+        for ((id, pr) in grip) {
+            val w = pr.first
+            val wb = partBody[id] ?: continue
+            val host = wheelHost[id]?.let { partBody[it] }
+            var m = wb.mass
+            if (host != null && host !== wb) m += host.mass / max(1, perHost[host] ?: 1)
+            wb.isAwake = true
+            val f = m * d.gravity * 1.6f
+            wb.applyForce(Vec2(pr.second.x * f, pr.second.y * f), wb.worldCenter)
+        }
+    }
+
+    // ---------------- огонь ----------------
+
+    class Flame(var x: Float, var y: Float, var vx: Float, var vy: Float, var life: Float, val max: Float)
+    val flames = ArrayList<Flame>()
+    private val burn = HashMap<Int, Float>()
+    private val heat = HashMap<Int, Float>()
+    private var fireTick = 0
+    private val rnd = java.util.Random(7)
+
+    fun burning(id: Int) = (burn[id] ?: 0f) > 0f
+
+    private fun addHeat(q: Part, amount: Float) {
+        if (q.iron || q.id in dead || burning(q.id)) return
+        heat[q.id] = (heat[q.id] ?: 0f) + amount
+    }
+
+    /** Струя огнемёта: лучи веером, поджигаем то, что попало, и пускаем частицы пламени. */
+    private fun flame(p: Part, body: Body) {
+        val a = body.angle + p.dirDeg() * RAD
+        val c0 = body.getWorldPoint(partLocal[p.id]!!)
+        val org = Vec2(c0.x + cos(a) * 0.62f, c0.y + sin(a) * 0.62f)
+        val range = p.get("range")
+        val spread = p.get("spread") * RAD
+        val hr = p.get("heat")
+        val bv = body.getLinearVelocityFromWorldPoint(org)
+        fireTick++
+        for (k in 0..4) {
+            val ang = a + spread * (k / 4f - 0.5f)
+            val dx = cos(ang)
+            val dy = sin(ang)
+            var frac = 1f
+            var hitP: Part? = null
+            world.raycast(object : RayCastCallback {
+                override fun reportFixture(f: Fixture, point: Vec2, normal: Vec2, fraction: Float): Float {
+                    val ud = f.userData
+                    if (ud is Proj || f.isSensor || ud === p) return -1f
+                    frac = fraction
+                    hitP = ud as? Part
+                    return fraction
+                }
+            }, c0, Vec2(c0.x + dx * (range + 0.62f), c0.y + dy * (range + 0.62f)))
+            hitP?.let { addHeat(it, hr * DT * (1.3f - 0.6f * frac)) }
+            if ((fireTick + k) % 2 == 0 && flames.size < 260) {
+                val v = range / 0.45f * (0.8f + 0.4f * rnd.nextFloat())
+                val len = max(0f, (range + 0.62f) * frac - 0.62f)
+                val life = max(0.06f, len / v)
+                flames.add(Flame(org.x, org.y, bv.x + dx * v, bv.y + dy * v + 0.4f, life, life))
+            }
+        }
+    }
+
+    private fun updateFire(dt: Float) {
+        val it = flames.iterator()
+        while (it.hasNext()) {
+            val f = it.next()
+            f.life -= dt
+            if (f.life <= 0f) { it.remove(); continue }
+            f.x += f.vx * dt
+            f.y += f.vy * dt
+            f.vy += 1.5f * dt // пламя слегка поднимается
+        }
+        if (burn.isEmpty() && heat.isEmpty()) return
+        for (p in d.parts) {
+            if (p.id in dead) { burn.remove(p.id); heat.remove(p.id); continue }
+            val b = burn[p.id] ?: 0f
+            if (b <= 0f) {
+                val h = heat[p.id] ?: continue
+                if (h >= 1f) {
+                    burn[p.id] = 8f
+                    heat.remove(p.id)
+                } else if (h > 0f) heat[p.id] = max(0f, h - 0.4f * dt)
+                continue
+            }
+            val left = b - dt
+            burn[p.id] = left
+            if (d.damage > 0f) pendingDmg[p.id] = (pendingDmg[p.id] ?: 0f) + max(6f, (maxHp[p.id] ?: 100f) * 0.05f) * dt
+            // огонь переходит на соседей по сетке
+            val pp = partPos(p)
+            for (q in d.parts) {
+                if (q === p || q.id in dead || q.iron || burning(q.id)) continue
+                val qp = partPos(q)
+                val dx = qp.x - pp.x
+                val dy = qp.y - pp.y
+                val lim = p.radius() + q.radius() + 0.2f // детали вплотную (даже не соединённые) передают огонь
+                if (dx * dx + dy * dy <= lim * lim) addHeat(q, 0.9f * dt)
+            }
+            val elapsed = 8f - left
+            if (p.type == PartType.TANK && elapsed > 2.5f && (fuel[p.id] ?: 0f) > 0f && spent.add(p.id)) {
+                explode(partPos(p), 3.2f, 35f)
+                pendingDmg[p.id] = 99999f
+            }
+            if (p.type == PartType.DYNAMITE && !fuse.containsKey(p.id) && elapsed > 0.5f) fuse[p.id] = 0.8f
+        }
+    }
+
     private fun buildStructs() {
+        if (d.map == Terrain.SPACE_MAP) return
         for (st in d.structs) {
             val sc = st.scale()
             val fl = if (st.flip) -1f else 1f
@@ -353,10 +1440,11 @@ class Sim(val d: Design, val needControl: Boolean = true) {
                     e.set(Vec2(st.x + a[0] * sc * fl, base - 0.02f + a[1] * sc), Vec2(st.x + b[0] * sc * fl, base - 0.02f + b[1] * sc))
                     val fd = FixtureDef()
                     fd.shape = e
-                    fd.friction = 0.9f
+                    fd.friction = if (st.type.rail) 3f else 0.9f
                     fd.restitution = st.type.bounce
                     body.createFixture(fd)
                 }
+                if (st.type == StructType.CONVEYOR) conveyors.add(Conveyor(body, st.get("speed") * fl))
             } else {
                 for (r in Structs.boxes(st.type)) {
                     val bd = BodyDef()
@@ -380,24 +1468,104 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         }
     }
 
+    // ---------------- город: динамическая подгрузка ----------------
+
+    fun cityLoaded(i: Int) = cityLots.containsKey(i)
+    /** Участок пропущен (занят машиной или сооружением) — здания там нет. */
+    fun cityLotEmpty(i: Int) = cityLots[i]?.isEmpty() == true && City.lot(i)?.boxes?.isNotEmpty() == true
+    fun cityLoadedCount() = cityLots.size
+
+    /**
+     * Физика есть только у зданий рядом с машиной (немного позади и далеко впереди): остальные —
+     * просто картинка. Так город не тормозит. Вызывать только вне шага мира.
+     */
+    private fun updateCity(force: Boolean = false) {
+        if (d.map != City.MAP) return
+        if (!force && cityTick++ % 6 != 0) return
+        var minX = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            val b = partBody[p.id] ?: continue
+            val x = b.getWorldPoint(partLocal[p.id]!!).x
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+        }
+        if (minX > maxX) return
+        val lo = City.indexAt(minX - 70f)
+        val hi = City.indexAt(maxX + 150f)
+        for (i in max(0, lo)..hi) if (!cityLots.containsKey(i)) loadLot(i)
+        val far = ArrayList<Int>()
+        for (k in cityLots.keys) if (k < lo - 3 || k > hi + 3) far.add(k)
+        for (k in far) unloadLot(k)
+    }
+
+    private fun loadLot(i: Int) {
+        val lot = City.lot(i)
+        if (lot == null || lot.boxes.isEmpty() || City.blocked(lot, d.structs)) { cityLots[i] = emptyList(); return }
+        // машина стоит внутри участка — не создаём здание поверх неё
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            val b = partBody[p.id] ?: continue
+            val w = b.getWorldPoint(partLocal[p.id]!!)
+            if (abs(w.x - lot.cx) < lot.width / 2f + 1.5f && w.y < lot.height + 1.5f) { cityLots[i] = emptyList(); return }
+        }
+        val base = Terrain.height(lot.cx, d.hills, d.map) + 0.02f
+        val list = ArrayList<SBox>()
+        for (cb in lot.boxes) {
+            val bd = BodyDef()
+            bd.type = BodyType.DYNAMIC
+            bd.position.set(lot.cx + cb.x, base + cb.y)
+            bd.awake = false // спит, пока его не заденут: экономит расчёты
+            val body = world.createBody(bd)
+            val sh = PolygonShape()
+            sh.setAsBox(cb.w / 2f, cb.h / 2f)
+            val fd = FixtureDef()
+            fd.shape = sh
+            fd.density = if (cb.deco == 0) 1.2f else 0.4f
+            fd.friction = 0.6f
+            fd.restitution = 0.05f
+            val sb = SBox(body, cb.w, cb.h, cb.color, false)
+            sb.deco = cb.deco
+            sb.seed = cb.seed
+            fd.userData = sb
+            body.createFixture(fd)
+            sb.px = body.position.x; sb.py = body.position.y; sb.pa = body.angle
+            sboxes.add(sb)
+            list.add(sb)
+        }
+        cityLots[i] = list
+    }
+
+    private fun unloadLot(i: Int) {
+        val l = cityLots.remove(i) ?: return
+        if (l.isEmpty()) return
+        val set = HashSet<SBox>(l)
+        for (sb in l) world.destroyBody(sb.body)
+        sboxes.removeAll(set)
+    }
+
     /** Делит детали на отдельные машины: соседи по сетке и любые связи (кроме сигнальных) — одна машина. */
-    private fun computeCars() {
-        carBase.clear(); carGroup.clear()
+    private fun computeCars(selected: List<Part> = d.parts) {
+        val selectedIds = selected.map { it.id }.toHashSet()
+        for (id in selectedIds) { carBase.remove(id); carGroup.remove(id) }
         val parent = HashMap<Int, Int>()
-        for (p in d.parts) parent[p.id] = p.id
+        for (p in selected) parent[p.id] = p.id
         fun find(i: Int): Int {
             var r = i
             var pr = parent[r] ?: r
             while (pr != r) { r = pr; pr = parent[r] ?: r }
             return r
         }
-        fun union(a: Int, b: Int) { parent[find(a)] = find(b) }
-        for (a in d.parts) for (b in d.parts) if (a.id < b.id && abs(a.gx - b.gx) + abs(a.gy - b.gy) == 1) union(a.id, b.id)
-        for (l in d.links) if (l.type != LinkType.SIGNAL && parent.containsKey(l.a) && parent.containsKey(l.b)) union(l.a, l.b)
+        fun union(a: Int, b: Int) { if (parent.containsKey(a) && parent.containsKey(b)) parent[find(a)] = find(b) }
+        for (a in selected) for (b in selected) if (a.id < b.id && abs(a.gx - b.gx) + abs(a.gy - b.gy) == 1 && glues(a, b) && !a.type.isStatic() && !b.type.isStatic()) union(a.id, b.id)
+        for (l in d.links) if (l.type != LinkType.SIGNAL) union(l.a, l.b)
+        for ((v, o) in d.virtualOwner) union(v, o)
+        var nextGroup = (carGroup.values.minOrNull() ?: 0) - 1
         val idx = HashMap<Int, Int>()
-        for (p in d.parts) {
+        for (p in selected) {
             val r = find(p.id)
-            val g = idx.getOrPut(r) { -(idx.size + 1) }
+            val g = idx.getOrPut(r) { nextGroup-- }
             carBase[p.id] = g
             carGroup[p.id] = g
         }
@@ -406,7 +1574,6 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     /** Состыкованные машины считаются одной (не толкают друг друга); расцепились — снова разные. */
     private fun refreshCarGroups() {
         docksChanged = false
-        if (!d.carHit) return
         val rep = HashMap<Int, Int>()
         fun find(g: Int): Int { var r = g; while (true) { val n = rep[r] ?: return r; r = n } }
         for (dk in docks) {
@@ -418,6 +1585,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             val g = find(carBase[p.id] ?: continue)
             if (carGroup[p.id] == g) continue
             carGroup[p.id] = g
+            if (!d.carHit) continue
             val f = partFixture[p.id] ?: continue
             val fl = Filter()
             fl.groupIndex = g
@@ -441,7 +1609,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             fd.shape = s
             area = 1f
         }
-        fd.density = p.get("mass") / area
+        fd.density = (p.get("mass") + (if (p.iron) 0.3f else 0f)) / area
         fd.friction = 0.12f // корпус скользит: колесо на одном уровне с блоком не должно тормозиться об землю
         fd.restitution = 0.05f
         fd.filter.groupIndex = gi(p) // детали машины не сталкиваются друг с другом
@@ -464,7 +1632,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             if (a.type == PartType.DOCK && b.type == PartType.DOCK) continue
             // ступицы клеятся отдельно (ниже): у них есть ротор, который крутится
             if (a.type == PartType.HUBMOTOR || b.type == PartType.HUBMOTOR) continue
-            if (a.id < b.id && abs(a.gx - b.gx) + abs(a.gy - b.gy) == 1) parent[find(a.id)] = find(b.id)
+            if (a.id < b.id && abs(a.gx - b.gx) + abs(a.gy - b.gy) == 1 && glues(a, b)) parent[find(a.id)] = find(b.id)
         }
         // Мотор-ступица склеивается с соседями-рамой, но НЕ с деталями своего ротора
         // (ротор = всё, что склеено с деталью, подключённой связью «Ротор»).
@@ -477,7 +1645,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
                 for (l in d.links) if (l.type == LinkType.ROTOR && l.a == h.id) snap[l.b]?.let { rotor.add(it) }
                 var merged = false
                 for (n in ps) {
-                    if (n === h || abs(n.gx - h.gx) + abs(n.gy - h.gy) != 1) continue
+                    if (n === h || abs(n.gx - h.gx) + abs(n.gy - h.gy) != 1 || !glues(h, n)) continue
                     if (n.type != PartType.HUBMOTOR && snap[n.id] in rotor) continue
                     parent[find(h.id)] = find(n.id)
                     merged = true
@@ -488,7 +1656,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
                     val direct = HashSet<Int>()
                     for (l in d.links) if (l.type == LinkType.ROTOR && l.a == h.id) direct.add(l.b)
                     for (n in ps) {
-                        if (n === h || abs(n.gx - h.gx) + abs(n.gy - h.gy) != 1 || n.id in direct) continue
+                        if (n === h || abs(n.gx - h.gx) + abs(n.gy - h.gy) != 1 || n.id in direct || !glues(h, n)) continue
                         parent[find(h.id)] = find(n.id)
                     }
                 }
@@ -497,35 +1665,74 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         return ps.groupBy { find(it.id) }.values.toList()
     }
 
-    private fun buildBodies(offY: Float) {
-        val solid = d.parts.filter { !it.isWheel }
+    private fun buildBodies(offY: Float, selected: List<Part> = d.parts) {
+        // рельсы: одно неподвижное тело, рёбра по контурам клеток
+        val rails = selected.filter { it.type.isStatic() }
+        if (rails.isNotEmpty()) {
+            val rb = world.createBody(BodyDef())
+            for (p in rails) {
+                val cx = p.gx + dx
+                val cy = p.gy + offY
+                val o = railOutline(p.type, p.rot)
+                for (i in o.indices) {
+                    val a = o[i]
+                    val b = o[(i + 1) % o.size]
+                    val e = EdgeShape()
+                    e.set(Vec2(cx + a[0], cy + a[1]), Vec2(cx + b[0], cy + b[1]))
+                    railEdges.add(floatArrayOf(cx + a[0], cy + a[1], cx + b[0], cy + b[1]))
+                    val fd = FixtureDef()
+                    fd.shape = e
+                    fd.friction = 3f
+                    rb.createFixture(fd)
+                }
+                partBody[p.id] = rb
+                partLocal[p.id] = Vec2(cx, cy)
+            }
+        }
+        val solid = selected.filter { !it.isWheel && !it.type.isStatic() && it.id !in d.virtualOwner }
         for (g in components(solid)) {
             val o = g[0]
             val bd = BodyDef()
             bd.type = BodyType.DYNAMIC
             bd.position.set(o.gx + dx, o.gy + offY)
             bd.angularDamping = 0.05f
+            if (d.map == Terrain.SPACE_MAP) {
+                val orbitalVelocity = celestialBodies.firstOrNull { it.name == "Земля" }?.body?.linearVelocity
+                if (orbitalVelocity != null) bd.linearVelocity.set(orbitalVelocity)
+            }
             val body = world.createBody(bd)
             for (p in g) {
                 val c = Vec2((p.gx - o.gx).toFloat(), (p.gy - o.gy).toFloat())
                 partFixture[p.id] = body.createFixture(fixtureFor(p, c))
                 partBody[p.id] = body
                 partLocal[p.id] = c
+                if (p.type == PartType.TOUCHSENSOR) body.isSleepingAllowed = false // иначе касание «засыпает»
             }
         }
-        for (w in d.parts) {
+        val selectedIds = selected.map { it.id }.toHashSet()
+        for ((v, o) in d.virtualOwner) {
+            if (v !in selectedIds) continue
+            // детали схемы внутри микросхемы живут в её теле
+            partBody[v] = partBody[o] ?: continue
+            partLocal[v] = partLocal[o] ?: continue
+        }
+        for (w in selected) {
             if (!w.isWheel) continue
             val r = w.get("radius")
             val bd = BodyDef()
             bd.type = BodyType.DYNAMIC
             bd.position.set(w.gx + dx, w.gy + offY)
             bd.angularDamping = 0.02f
+            if (d.map == Terrain.SPACE_MAP) {
+                val orbitalVelocity = celestialBodies.firstOrNull { it.name == "Земля" }?.body?.linearVelocity
+                if (orbitalVelocity != null) bd.linearVelocity.set(orbitalVelocity)
+            }
             val body = world.createBody(bd)
             val s = CircleShape()
             s.m_radius = r
             val fd = FixtureDef()
             fd.shape = s
-            fd.density = w.get("mass") / (3.1415927f * r * r)
+            fd.density = (w.get("mass") + (if (w.iron) 0.3f else 0f)) / (3.1415927f * r * r)
             fd.friction = w.get("friction")
             fd.restitution = 0.15f
             fd.filter.groupIndex = gi(w)
@@ -653,13 +1860,13 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             LinkType.ROTOR -> {
                 // ось в центре ступицы (pa — ступица): ротор вращается вокруг неё мотором
                 val j = RevoluteJointDef()
-                j.initialize(ba, bb, wa)
+                j.initialize(ba, bb, if (l.get("axis") > 0.5f) wb else wa)
                 j.enableMotor = true
                 j.maxMotorTorque = 0f
                 j.motorSpeed = 0f
                 linkJoint[l.id] = world.createJoint(j)
             }
-            LinkType.SIGNAL -> {} // логическая связь, физики нет
+            LinkType.SIGNAL, LinkType.CONVEYOR -> {} // логические связи, физики нет
             LinkType.HOSE, LinkType.WIRE, LinkType.CABLE -> {
                 // Шланг и провод — верёвка: не растягивается, но может провисать.
                 val j = RopeJointDef()
@@ -730,7 +1937,8 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             val pa = partPos(a)
             val pb = partPos(b)
             for (i in 0 until 3) {
-                debris.add(Debris((pa.x + pb.x) / 2f, (pa.y + pb.y) / 2f, (i - 1) * 1.5f, 2f, l.type.color, 1.5f))
+                val localKickY = if (d.map == Terrain.SPACE_MAP) 0f else 2f
+                debris.add(Debris((pa.x + pb.x) / 2f, (pa.y + pb.y) / 2f, (i - 1) * 1.5f, localKickY, l.type.color, 1.5f))
             }
         }
         say("Оборвалось: ${l.type.title}")
@@ -741,7 +1949,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     private fun grp(p: Part): Int = p.get("group").roundToInt().coerceIn(1, 4)
     private fun grp(l: Link): Int = l.get("group").roundToInt().coerceIn(1, 4)
     private fun thrOf(p: Part): Float =
-        sigOn[p.id]?.let { if (abs(it) < 0.01f) 0.01f else it } ?: if (canDrive) gThrottle[grp(p)] * power else 0f
+        sigOn[p.id]?.let { if (abs(it) < 0.01f) 0.01f else it } ?: if (manualControl(p.id) && drv(p.id)) gThrottle[grp(p)] * power else 0f
     private fun sg(p: Part): Boolean = sigOn.containsKey(p.id)
 
     /** Цель сигнала → газ/значение от датчиков в этом шаге. */
@@ -756,7 +1964,8 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         world.raycast(object : RayCastCallback {
             override fun reportFixture(f: Fixture, point: Vec2, normal: Vec2, fraction: Float): Float {
                 val ud = f.userData
-                if (ud is Part || ud is Proj || f.isSensor) return -1f
+                if (ud is Proj || f.isSensor) return -1f
+                if (ud is Part && carGroup[ud.id] == carGroup[s.id]) return -1f // свою машину не видим, чужие — да
                 hit = true
                 return 0f
             }
@@ -802,18 +2011,33 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     private val tTime = HashMap<Int, Float>()
     private val tPrev = HashMap<Int, Boolean>()
 
-    private fun emit(src: Part, on: Boolean, scale: Float = 1f, flip: Boolean = false) {
+    private fun emit(src: Part, on: Boolean, scale: Float = 1f, flip: Boolean = false, zoneMask: Int = 0) {
+        srcOn[src.id] = on
+        srcMask[src.id] = zoneMask
+        val motion = src.type == PartType.MOTIONSENSOR
         for (l in d.links) {
             if (l.type != LinkType.SIGNAL || l.a != src.id || l.id in brokenLinks) continue
-            if (on != (l.get("invert") > 0.5f)) {
-                val act = l.get("act").roundToInt()
-                if (act == 2) sigBrake.add(l.b) else {
-                    val old = sigOn[l.b]
-                    val v = (if (act == 1) -1f else 1f) * (if (flip) -1f else 1f) * scale
-                    // реверс сильнее газа; из двух газов берём больший
-                    if (old == null || (v < 0f && old > 0f) || (v * old > 0f && abs(v) > abs(old))) sigOn[l.b] = v
+            if (motion && l.get("invert") <= 0.5f) {
+                // датчик движения: у каждой зоны своё действие (настройки «Зона 1…4» связи)
+                for (z in 0 until 4) {
+                    if ((zoneMask shr z) and 1 == 0) continue
+                    val v = l.get("z" + (z + 1)).roundToInt()
+                    if (v == 1) continue // не реагировать
+                    applyAct(l, if (v == 0) l.get("act").roundToInt() else v - 2, scale, flip)
                 }
+            } else if (on != (l.get("invert") > 0.5f)) {
+                applyAct(l, l.get("act").roundToInt(), scale, flip)
             }
+        }
+    }
+
+    /** act: 0 — вперёд, 1 — реверс, 2 — тормоз. */
+    private fun applyAct(l: Link, act: Int, scale: Float, flip: Boolean) {
+        if (act == 2) sigBrake.add(l.b) else {
+            val old = sigOn[l.b]
+            val v = (if (act == 1) -1f else 1f) * (if (flip) -1f else 1f) * scale
+            // реверс сильнее газа; из двух газов берём больший
+            if (old == null || (v < 0f && old > 0f) || (v * old > 0f && abs(v) > abs(old))) sigOn[l.b] = v
         }
     }
 
@@ -822,7 +2046,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
 
     /** Кнопки РЕГ−/РЕГ+: меняют мощность всех регуляторов группы. */
     fun adjustReg(group: Int, delta: Float) {
-        for (p in d.parts) if (p.type == PartType.REGULATOR && grp(p) == group)
+        for (p in d.parts) if (manualControl(p.id) && p.type == PartType.REGULATOR && grp(p) == group)
             regLevel[p.id] = (regLvl(p) + delta).coerceIn(0f, 1f)
     }
 
@@ -830,7 +2054,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         for (p in d.parts) {
             if (p.type != PartType.SWITCH) continue
             if (p.id in dead) { powered[p.id] = 0f; continue }
-            val pressed = canAll && gSwitch[grp(p)]
+            val pressed = manualControl(p.id) && ctl(p.id) && gSwitch[grp(p)]
             val rising = pressed && swPrev[p.id] != true
             swPrev[p.id] = pressed
             val on = if (p.get("mode") < 0.5f) pressed else {
@@ -856,7 +2080,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         for (t in d.parts) {
             if (t.type != PartType.TIMER) continue
             if (t.id in dead) { powered[t.id] = 0f; continue }
-            val inp = sigOn.containsKey(t.id) || (canAll && gTimer[grp(t)])
+            val inp = sigOn.containsKey(t.id) || (manualControl(t.id) && ctl(t.id) && gTimer[grp(t)])
             val rising = inp && tPrev[t.id] != true
             tPrev[t.id] = inp
             if (rising) tTime[t.id] = 0f
@@ -881,28 +2105,265 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         }
     }
 
+    private val cruiseI = HashMap<Int, Float>()
+    private val latchState = HashMap<Int, Boolean>()
+    private val pulsePhase = HashMap<Int, Float>()
+    private val delayIn = HashMap<Int, Boolean>()
+    private val delayOut = HashMap<Int, Boolean>()
+
+    /** Активные входы элемента: пары (связь, активна ли) по состоянию источников на прошлом шаге. */
+    private fun inputsOf(p: Part): List<Pair<Link, Boolean>> {
+        val r = ArrayList<Pair<Link, Boolean>>()
+        for (l in d.links) {
+            if (l.type != LinkType.SIGNAL || l.b != p.id || l.id in brokenLinks || fromPult(l)) continue
+            val act = linkSrcActive(l, prevSrcOn[l.a] ?: false, prevSrcMask[l.a] ?: 0) != (l.get("invert") > 0.5f)
+            r.add(Pair(l, act))
+        }
+        return r
+    }
+
+    /** Контакты микросхем: пропускают сигнал (с уровнем) дальше — наружу или внутрь схемы. */
+    private fun updatePins() {
+        if (d.virtualOwner.isEmpty()) return
+        for (p in d.parts) {
+            if (p.type != PartType.CHIP) continue
+            powered[p.id] = 0f
+        }
+        for (p in d.parts) {
+            if (p.type != PartType.PIN) continue
+            val owner = d.virtualOwner[p.id] ?: continue
+            if (owner in dead) { powered[p.id] = 0f; continue }
+            val inp = sigOn[p.id]
+            powered[p.id] = if (inp != null) 1f else 0f
+            if (inp != null) powered[owner] = 1f
+            emit(p, inp != null, abs(inp ?: 1f), inp != null && inp < 0f)
+            if (p.id in sigBrake) for (l in d.links) if (l.type == LinkType.SIGNAL && l.a == p.id && l.id !in brokenLinks) sigBrake.add(l.b)
+        }
+    }
+
+    /** Вентиль, защёлка и генератор импульсов. */
+    private fun updateLogicCells() {
+        for (p in d.parts) {
+            val t = p.type
+            if (t != PartType.GATE && t != PartType.LATCH && t != PartType.PULSER && t != PartType.DELAY) continue
+            if (p.id in dead) { powered[p.id] = 0f; continue }
+            val inp = inputsOf(p)
+            val out: Boolean = when (t) {
+                PartType.GATE -> {
+                    val n = inp.size
+                    val k = inp.count { it.second }
+                    if (n == 0) false else when (p.get("mode").roundToInt()) {
+                        0 -> k == n
+                        1 -> k >= 1
+                        2 -> k == 1
+                        3 -> k == 0
+                        else -> k < n
+                    }
+                }
+                PartType.LATCH -> {
+                    var st = latchState[p.id] ?: (p.get("start") > 0.5f)
+                    var setOn = false
+                    var rst = false
+                    for ((l, a) in inp) if (a) { if (l.get("act").roundToInt() == 2) rst = true else setOn = true }
+                    if (setOn) st = true
+                    if (rst) st = false
+                    latchState[p.id] = st
+                    st
+                }
+                PartType.DELAY -> {
+                    val inOn = inp.any { it.second }
+                    val dl = p.get("delay")
+                    val hold = p.get("mode").roundToInt() == 1
+                    // pulsePhase: время, сколько вход в текущем состоянии
+                    val prevIn = delayIn[p.id] ?: false
+                    delayIn[p.id] = inOn
+                    var t0 = if (prevIn == inOn) (pulsePhase[p.id] ?: 0f) + DT else 0f
+                    pulsePhase[p.id] = t0
+                    if (hold) inOn || (prevIn || (delayOut[p.id] ?: false)) && t0 < dl
+                    else inOn && t0 >= dl
+                }
+                else -> {
+                    val run = inp.isEmpty() || inp.any { it.second }
+                    val per = p.get("period")
+                    if (!run) { pulsePhase[p.id] = 0f; false } else {
+                        val ph = ((pulsePhase[p.id] ?: 0f) + DT) % per
+                        pulsePhase[p.id] = ph
+                        ph < per * p.get("duty") / 100f
+                    }
+                }
+            }
+            delayOut[p.id] = out
+            powered[p.id] = if (out) 1f else 0f
+            emit(p, out)
+        }
+    }
+
+    /** Круиз-контроль: тяга пропорциональна недостатку скорости вдоль направления. */
+    private fun updateCruise(s: Part, body: Body) {
+        val pw = body.getWorldPoint(partLocal[s.id]!!)
+        val a = body.angle + s.dirDeg() * RAD
+        val dirV = Vec2(cos(a), sin(a))
+        val v = body.getLinearVelocityFromWorldPoint(pw)
+        val sp = v.x * dirV.x + v.y * dirV.y
+        val vt = s.get("speed")
+        val err = (vt - sp) / max(3f, vt)
+        // интегральная часть убирает постоянную недобор скорости
+        val ci = ((cruiseI[s.id] ?: 0f) + 0.5f * err * DT).coerceIn(0f, 1f)
+        cruiseI[s.id] = ci
+        val lvl = (s.get("kp") * err + ci).coerceIn(0f, 1f)
+        powered[s.id] = lvl
+        if (lvl > 0.001f) emit(s, true, lvl) else emit(s, false)
+        if (s.get("brake") > 0.5f && sp > vt * 1.05f + 0.3f) {
+            for (l in d.links) if (l.type == LinkType.SIGNAL && l.a == s.id && l.id !in brokenLinks) sigBrake.add(l.b)
+        }
+    }
+
+    /** Автопилот высоты: плавная тяга пропеллеров для зависания (ПД-регулятор с учётом веса). */
+    private fun updateAltHold(s: Part, body: Body) {
+        val pw = body.getWorldPoint(partLocal[s.id]!!)
+        val h = pw.y - Terrain.height(pw.x, d.hills, d.map) - 0.5f
+        val vy = body.getLinearVelocityFromWorldPoint(pw).y
+        var fmax = 0f
+        // пропеллеры достаём и через контакты микросхемы (автопилот внутри схемы → контакт → пропеллер снаружи)
+        val visited = HashSet<Int>()
+        val queue = ArrayDeque<Int>()
+        queue.add(s.id)
+        visited.add(s.id)
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            for (l in d.links) {
+                if (l.type != LinkType.SIGNAL || l.a != cur || l.id in brokenLinks) continue
+                val t = d.part(l.b) ?: continue
+                if (t.type == PartType.PROPELLER && t.id !in dead) { if (visited.add(t.id)) fmax += t.get("thrust") }
+                else if (t.type == PartType.PIN && visited.add(t.id)) queue.add(t.id)
+            }
+        }
+        // масса всей машины
+        var m = 0f
+        val seen = HashSet<Body>()
+        val grp = carGroup[s.id]
+        for (q in d.parts) {
+            if (q.id in dead || carGroup[q.id] != grp) continue
+            val b = partBody[q.id] ?: continue
+            if (seen.add(b)) m += b.mass
+        }
+        if (fmax <= 0f || m <= 0f) { powered[s.id] = 0f; return }
+        val acc = (s.get("kp") * (s.get("height") - h) - s.get("kd") * vy).coerceIn(-0.8f * d.gravity, 1.2f * d.gravity)
+        val tilt = max(0.5f, cos(body.angle))
+        val lvl = (m * (d.gravity + acc) / (fmax * tilt)).coerceIn(0f, 1f)
+        powered[s.id] = lvl
+        emit(s, true, lvl)
+    }
+
+    /** Датчик движения: веер лучей, ищем движущееся чужое тело (не земля, не своя машина). */
+    /** Битовая маска сработавших зон (бит 0 — зона 1, нижняя). */
+    private fun senseMotion(s: Part, body: Body): Int {
+        val a0 = body.angle + s.dirDeg() * RAD
+        val p1 = body.getWorldPoint(partLocal[s.id]!!)
+        val range = s.get("range") + 0.5f
+        val fov = s.get("fov") * RAD
+        val zones = s.get("zones").roundToInt().coerceIn(1, 4)
+        val thr = s.get("speed")
+        val mine = carBase[s.id]
+        var mask = 0
+        for (z in 0 until zones) for (k in 0..2) {
+            if ((mask shr z) and 1 == 1) break
+            val a = a0 - fov / 2f + fov * (z + 0.1f + 0.4f * k) / zones
+            val p2 = p1.add(Vec2(cos(a), sin(a)).mul(range))
+            var hitBody: Body? = null
+            var hitPt = Vec2()
+            world.raycast(object : RayCastCallback {
+                override fun reportFixture(f: Fixture, point: Vec2, normal: Vec2, fraction: Float): Float {
+                    val ud = f.userData
+                    if (f.isSensor) return -1f
+                    if (ud is Part && carBase[ud.id] == mine) return -1f
+                    hitBody = f.body
+                    hitPt = Vec2(point)
+                    return fraction
+                }
+            }, p1, p2)
+            val hb = hitBody ?: continue
+            if (hb.type != BodyType.DYNAMIC) continue
+            if (hb.getLinearVelocityFromWorldPoint(hitPt).length() > thr) mask = mask or (1 shl z)
+        }
+        return mask
+    }
+
+    /** Датчик включён, если к нему не подведены сигналы или хотя бы один из них (с прошлого шага) активен. */
+    private fun sensorEnabled(s: Part): Boolean {
+        var has = false
+        for (l in d.links) {
+            if (l.type != LinkType.SIGNAL || l.b != s.id || l.id in brokenLinks || fromPult(l)) continue
+            has = true
+            if (linkSrcActive(l, prevSrcOn[l.a] ?: false, prevSrcMask[l.a] ?: 0) != (l.get("invert") > 0.5f)) return true
+        }
+        return !has
+    }
+    /** Связь «Сигнал» от пульта: не источник сигнала, а разрешение пульту управлять этой деталью. */
+    private fun fromPult(l: Link) = d.part(l.a)?.type == PartType.CONTROL
+    private val srcOn = HashMap<Int, Boolean>()
+    private var prevSrcOn = HashMap<Int, Boolean>()
+    private val srcMask = HashMap<Int, Int>()
+    private var prevSrcMask = HashMap<Int, Int>()
+
+    /** Состояние источника для конкретной связи: у датчика движения связь может слушать одну зону. */
+    private fun linkSrcActive(l: Link, on: Boolean, mask: Int): Boolean {
+        if (d.part(l.a)?.type != PartType.MOTIONSENSOR) return on
+        for (z in 0 until 4) if ((mask shr z) and 1 == 1 && l.get("z" + (z + 1)).roundToInt() != 1) return true
+        return false
+    }
+
     private fun updateSensors() {
+        prevSrcOn = HashMap(srcOn)
+        srcOn.clear()
+        prevSrcMask = HashMap(srcMask)
+        srcMask.clear()
         sigOn.clear()
         sigBrake.clear()
         sigTargets.clear()
-        for (l in d.links) if (l.type == LinkType.SIGNAL && l.id !in brokenLinks) sigTargets.add(l.b)
+        for (l in d.links) if (l.type == LinkType.SIGNAL && l.id !in brokenLinks && !fromPult(l)) sigTargets.add(l.b)
         for (s in d.parts) {
             if (!s.type.isSensor()) continue
             if (s.id in dead) { powered[s.id] = 0f; continue }
             val body = partBody[s.id] ?: continue
+            if (!sensorEnabled(s)) { powered[s.id] = 0f; touchGnd.remove(s.id); touchCar.remove(s.id); emit(s, false); continue }
+            if (s.type == PartType.MOTIONSENSOR) {
+                val mask = senseMotion(s, body)
+                powered[s.id] = if (mask != 0) 1f else 0f
+                emit(s, mask != 0, 1f, false, mask)
+                continue
+            }
+            if (s.type == PartType.ALTHOLD) { updateAltHold(s, body); continue }
+            if (s.type == PartType.CRUISE) { updateCruise(s, body); continue }
             val on = when (s.type) {
                 PartType.SENSOR -> senseRay(s, body)
                 PartType.ALTSENSOR -> {
                     val pw = body.getWorldPoint(partLocal[s.id]!!)
                     val h = pw.y - Terrain.height(pw.x, d.hills, d.map) - 0.5f
-                    if (s.get("mode") < 0.5f) h > s.get("height") else h < s.get("height")
+                    val h1 = s.get("height")
+                    when (s.get("mode").roundToInt()) {
+                        0 -> h > h1
+                        1 -> h < h1
+                        else -> h >= min(h1, s.get("height2")) && h <= max(h1, s.get("height2"))
+                    }
                 }
                 PartType.SPEEDSENSOR -> {
                     val sp = body.linearVelocity.length()
                     if (s.get("mode") < 0.5f) sp > s.get("speed") else sp < s.get("speed")
                 }
+                PartType.TOUCHSENSOR -> {
+                    val g = touchGnd.remove(s.id) ?: 0f
+                    val c2 = touchCar.remove(s.id) ?: 0f
+                    val thr = s.get("force")
+                    when (s.get("what").roundToInt()) {
+                        1 -> g > thr
+                        2 -> c2 > thr
+                        else -> g > thr || c2 > thr
+                    }
+                }
                 PartType.CHARGESENSOR -> {
-                    val tot = if (s.get("what") > 0.5f) totalFuel() else totalCharge()
+                    val tot = if (s.get("what") > 0.5f) totalForPart(s, fuel, setOf(PartType.TANK, PartType.ROCKET, PartType.LAUNCHER))
+                        else totalForPart(s, charge, setOf(PartType.BATTERY, PartType.RTG, PartType.SOLAR))
                     val pct = if (tot.second > 0f) tot.first / tot.second * 100f else 0f
                     if (s.get("mode") < 0.5f) pct < s.get("level") else pct > s.get("level")
                 }
@@ -913,7 +2374,11 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         }
         updateSwitches()
         updateTimers()
+        updatePins()
         updateRegulators()
+        updatePins()
+        updateLogicCells()
+        updatePins() // контакты пропускают сигнал несколько раз: порядок элементов внутри схемы не важен
         for (t in sigTargets) {
             val tp = d.part(t) ?: continue
             if (tp.type == PartType.SIGNALBOX) powered[t] = if (sigOn.containsKey(t)) 1f else 0f
@@ -1021,18 +2486,80 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     /** Стыковка: притяжение, захват и расцепление. Вызывается вне шага мира. */
     private fun dockAdj(a: Part, b: Part) = abs(a.gx - b.gx) + abs(a.gy - b.gy) == 1
 
+    /**
+     * Стыковка включена: если к ней подведён сигнал — по сигналу (есть сигнал — сцепляется, нет — расцепляется);
+     * иначе кнопкой СТЫК своей группы (нужен пульт, а для соседних с самого начала модулей — не нужен).
+     */
+    private fun dockOn(p: Part, adj: Boolean): Boolean =
+        if (p.id in sigTargets) sg(p) else manualControl(p.id) && (canAll || adj) && gDock[grp(p)] && (!canAll || ctlAll || p.id in ctlLinked || adj)
+
+    /** Передаёт ресурс между двумя отдельными аппаратами, соединёнными стыковкой. */
+    private fun transferResource(
+        groupA: Int,
+        groupB: Int,
+        store: HashMap<Int, Float>,
+        accepted: Set<PartType>,
+        rate: Float
+    ) {
+        if (rate <= 0f || groupA == groupB) return
+        val a = d.parts.filter { it.id !in dead && carBase[it.id] == groupA && it.type in accepted }
+        val b = d.parts.filter { it.id !in dead && carBase[it.id] == groupB && it.type in accepted }
+        if (a.isEmpty() || b.isEmpty()) return
+        val capA = a.sumOf { (capacity[it.id] ?: 0f).toDouble() }.toFloat()
+        val capB = b.sumOf { (capacity[it.id] ?: 0f).toDouble() }.toFloat()
+        if (capA <= 0f || capB <= 0f) return
+        val curA = a.sumOf { (store[it.id] ?: 0f).toDouble() }.toFloat()
+        val curB = b.sumOf { (store[it.id] ?: 0f).toDouble() }.toFloat()
+        val fillA = curA / capA
+        val fillB = curB / capB
+        if (abs(fillA - fillB) < 0.001f) return
+        val source = if (fillA > fillB) a else b
+        val target = if (fillA > fillB) b else a
+        var amount = min(rate * DT, min(
+            source.sumOf { (store[it.id] ?: 0f).toDouble() }.toFloat(),
+            target.sumOf { ((capacity[it.id] ?: 0f) - (store[it.id] ?: 0f)).coerceAtLeast(0f).toDouble() }.toFloat()
+        ))
+        for (src in source) {
+            if (amount <= 0f) break
+            val available = store[src.id] ?: 0f
+            val take = min(available, amount)
+            if (take <= 0f) continue
+            store[src.id] = available - take
+            var left = take
+            for (dst in target) {
+                if (left <= 0f) break
+                val room = ((capacity[dst.id] ?: 0f) - (store[dst.id] ?: 0f)).coerceAtLeast(0f)
+                val put = min(room, left)
+                if (put > 0f) { store[dst.id] = (store[dst.id] ?: 0f) + put; left -= put }
+            }
+            amount -= take
+        }
+    }
+
+    /** После стыковки модули автоматически выравнивают запас топлива и энергии. */
+    private fun transferDockResources() {
+        for (dk in docks) {
+            val ga = carBase[dk.a.id] ?: continue
+            val gb = carBase[dk.b.id] ?: continue
+            val fuelRate = min(dk.a.get("fuelRate"), dk.b.get("fuelRate"))
+            val energyRate = min(dk.a.get("energyRate"), dk.b.get("energyRate"))
+            transferResource(ga, gb, fuel, setOf(PartType.TANK), fuelRate)
+            transferResource(ga, gb, charge, setOf(PartType.BATTERY, PartType.RTG, PartType.SOLAR), energyRate)
+        }
+    }
+
     private fun updateDocks() {
         val it = docks.iterator()
         while (it.hasNext()) {
             val dk = it.next()
-            var release = !((canAll || dockAdj(dk.a, dk.b)) && gDock[dk.group]) || dk.a.id in dead || dk.b.id in dead || !jointAlive(dk.joint)
+            var release = !(dockOn(dk.a, dockAdj(dk.a, dk.b)) && dockOn(dk.b, dockAdj(dk.a, dk.b))) || dk.a.id in dead || dk.b.id in dead || !jointAlive(dk.joint)
             if (!release) {
                 dk.joint.getReactionForce(1f / DT, tmp)
                 if (tmp.length() > dk.strength) { release = true; say("Сцепка оборвалась") }
             }
             if (release) { destroyJointSafe(dk.joint); it.remove(); docksChanged = true }
         }
-        val ds = d.parts.filter { it.type == PartType.DOCK && it.id !in dead && gDock[grp(it)] }
+        val ds = d.parts.filter { it.type == PartType.DOCK && it.id !in dead && dockOn(it, true) }
         if (docksChanged) refreshCarGroups()
         if (ds.size < 2) return
         for (i in ds.indices) for (j in i + 1 until ds.size) {
@@ -1042,7 +2569,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             val bb = partBody[b.id] ?: continue
             if (ba === bb) continue
             val adj = dockAdj(a, b)
-            if (!canAll && !adj) continue
+            if (!dockOn(a, adj) || !dockOn(b, adj)) continue
             if (docks.any { (it.a === a && it.b === b) || (it.a === b && it.b === a) }) continue
             val pa = ba.getWorldPoint(partLocal[a.id]!!)
             val pb = bb.getWorldPoint(partLocal[b.id]!!)
@@ -1100,14 +2627,35 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         private set
     var canAll = true
         private set
+    private var ctlAll = true
+    private var pigAlive = true
+    private val ctlLinked = HashSet<Int>()
+    /** Кнопки пульта действуют на эту деталь (пульт жив и либо управляет всем, либо деталь к нему подключена). */
+    private fun ctl(id: Int) = canAll && (ctlAll || id in ctlLinked || (d.virtualOwner[id]?.let { it in ctlLinked } == true))
+    private fun ctl(l: Link) = canAll && (ctlAll || l.a in ctlLinked || l.b in ctlLinked)
+    /** Газ и тормоз: свин управляет всем, пульт — по своей области. */
+    /** Ручные команды с панели относятся только к последнему выбранному аппарату. */
+    private fun manualControl(id: Int) = id in focusPartIds
+    private fun drv(id: Int) = canDrive && (pigAlive || ctl(id))
 
     private fun updateControl() {
-        if (!needControl) { canDrive = true; canAll = true; return }
+        if (!needControl) { canDrive = true; canAll = true; ctlAll = true; pigAlive = true; return }
+        ctlAll = false
+        ctlLinked.clear()
+        for (c in d.parts) {
+            if (c.type != PartType.CONTROL || c.id in dead || c.id in detached) continue
+            if (c.get("scope") < 0.5f) ctlAll = true
+            else for (l in d.links) {
+                if (l.type != LinkType.SIGNAL || l.id in brokenLinks) continue
+                if (l.a == c.id) ctlLinked.add(l.b) else if (l.b == c.id) ctlLinked.add(l.a)
+            }
+        }
         val pig = d.parts.any { it.type == PartType.PIG && it.id !in dead && it.id !in detached }
         val con = d.parts.any { it.type == PartType.CONTROL && it.id !in dead && it.id !in detached }
         val drive = pig || con
         if (canDrive && !drive && d.parts.any { it.type == PartType.PIG || it.type == PartType.CONTROL }) say("Потеряно управление!")
         else if (canAll && !con && drive && d.parts.any { it.type == PartType.CONTROL }) say("Потерян пульт управления")
+        pigAlive = pig
         canDrive = drive
         canAll = con
     }
@@ -1116,6 +2664,11 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         updateControl()
         updateSensors()
         updateWinches(dt)
+        updateConveyors()
+        updateRailGrip()
+        updateTools(dt)
+        updateResourceIndustry(dt)
+        updateFire(dt)
         for (pr in projectiles) pr.life -= dt
         val wTorque = HashMap<Int, Float>()
         val wSpeed = HashMap<Int, Float>()
@@ -1138,39 +2691,41 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             val isEngine = src.type == PartType.ENGINE
             val want = if (isEngine) LinkType.HOSE else LinkType.WIRE
             val store = if (isEngine) fuel else charge
-            var supply = -1
-            for (l in d.links) {
-                if (!linkIs(l, want) || l.id in brokenLinks) continue
-                val other = if (l.a == src.id) l.b else if (l.b == src.id) l.a else continue
-                if ((store[other] ?: 0f) > 0f) { supply = other; break }
-            }
-            val active = supply >= 0 && abs(thr) > 0.01f
-            powered[src.id] = if (active) abs(thr) else 0f
-            if (!active) continue
+            val supply = supplyFor(src, want, store)
+            if (supply < 0 || abs(thr) <= 0.01f) { powered[src.id] = 0f; continue }
             val pw = src.get("power")
-            store[supply] = max(0f, (store[supply] ?: 0f) - src.get("rate") * (pw / 60f) * abs(thr) * dt)
+            // Электромотор обязан получить энергию через общий лимитер источника.
+            // Поэтому все моторы и инструменты делят одну мощность батареи/генератора.
+            val fraction = if (isEngine) 1f else drawCharge(
+                supply, src.get("rate") * (pw / 60f) * abs(thr) * dt
+            )
+            powered[src.id] = abs(thr) * fraction
+            if (fraction <= 0.001f) continue
+            if (isEngine) {
+                fuel[supply] = max(0f, (fuel[supply] ?: 0f) - src.get("rate") * (pw / 60f) * abs(thr) * dt)
+            }
             for (l in d.links) {
                 if (l.type != LinkType.SHAFT || l.a != src.id || l.id in brokenLinks) continue
                 var ratio = l.get("ratio")
                 if (abs(ratio) < 0.2f) ratio = if (ratio < 0f) -0.2f else 0.2f
                 val spd = thr * src.get("speed") / ratio
-                val tq = pw * abs(ratio) * abs(thr)
+                val tq = pw * abs(ratio) * abs(thr) * fraction
                 wTorque[l.b] = (wTorque[l.b] ?: 0f) + tq
                 wSpeed[l.b] = (wSpeed[l.b] ?: 0f) + tq * spd
             }
         }
         // автономные мотор-колёса: свой мотор, питание от батареи по проводу
         for (p in d.parts) {
-            if (p.type != PartType.AUTOWHEEL) continue
+            if (p.type != PartType.AUTOWHEEL && p.type != PartType.RAILAUTO) continue
             if (p.id in dead) { powered[p.id] = 0f; continue }
             val thr = thrOf(p)
             val sup = supplyFor(p, LinkType.WIRE, charge)
             if (sup < 0 || abs(thr) < 0.01f) { powered[p.id] = 0f; continue }
             val pw = p.get("power")
-            charge[sup] = max(0f, (charge[sup] ?: 0f) - p.get("rate") * (pw / 60f) * abs(thr) * dt)
-            powered[p.id] = abs(thr)
-            wTorque[p.id] = (wTorque[p.id] ?: 0f) + pw * abs(thr)
-            wSpeed[p.id] = (wSpeed[p.id] ?: 0f) + pw * abs(thr) * thr * p.get("speed")
+            val fr = drawCharge(sup, p.get("rate") * (pw / 60f) * abs(thr) * dt)
+            powered[p.id] = abs(thr) * fr
+            wTorque[p.id] = (wTorque[p.id] ?: 0f) + pw * abs(thr) * fr
+            wSpeed[p.id] = (wSpeed[p.id] ?: 0f) + pw * abs(thr) * thr * p.get("speed") * fr
         }
         // мотор-ступицы: крутят ротор (связи «Ротор»), питание от батареи по проводу
         for (p in d.parts) {
@@ -1180,23 +2735,23 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             val sup = supplyFor(p, LinkType.WIRE, charge)
             if (sup < 0 || abs(thr) < 0.01f) { powered[p.id] = 0f; continue }
             val pw = p.get("power")
-            charge[sup] = max(0f, (charge[sup] ?: 0f) - p.get("rate") * (pw / 60f) * abs(thr) * dt)
-            powered[p.id] = abs(thr)
-            wTorque[p.id] = pw * abs(thr)
-            wSpeed[p.id] = pw * abs(thr) * thr * p.get("speed")
+            val fr = drawCharge(sup, p.get("rate") * (pw / 60f) * abs(thr) * dt)
+            powered[p.id] = abs(thr) * fr
+            wTorque[p.id] = pw * abs(thr) * fr
+            wSpeed[p.id] = pw * abs(thr) * thr * p.get("speed") * fr
         }
         // ускорители, пропеллеры, реактивные, ракетницы
         for (p in d.parts) {
             if (p.id in dead) continue
             if (p.type != PartType.ROCKET && p.type != PartType.PROPELLER &&
-                p.type != PartType.JET && p.type != PartType.LAUNCHER) continue
+                p.type != PartType.JET && p.type != PartType.LAUNCHER && p.type != PartType.FLAMETHROWER) continue
             val body = partBody[p.id] ?: continue
             val g = grp(p)
             var f = 0f
             when (p.type) {
                 PartType.ROCKET -> {
                     val left = fuel[p.id] ?: 0f
-                    if ((canAll && gBoost[g] || sg(p)) && left > 0f) {
+                    if ((manualControl(p.id) && ctl(p.id) && gBoost[g] || sg(p)) && left > 0f) {
                         f = p.get("thrust")
                         fuel[p.id] = max(0f, left - dt)
                         powered[p.id] = 1f
@@ -1204,19 +2759,27 @@ class Sim(val d: Design, val needControl: Boolean = true) {
                 }
                 PartType.JET -> {
                     val sup = supplyFor(p, LinkType.HOSE, fuel)
-                    if ((canAll && gBoost[g] || sg(p)) && sup >= 0) {
+                    if ((manualControl(p.id) && ctl(p.id) && gBoost[g] || sg(p)) && sup >= 0) {
                         f = p.get("thrust")
                         fuel[sup] = max(0f, (fuel[sup] ?: 0f) - p.get("rate") * dt)
                         powered[p.id] = 1f
+                    } else powered[p.id] = 0f
+                }
+                PartType.FLAMETHROWER -> {
+                    val sup = supplyFor(p, LinkType.HOSE, fuel)
+                    if ((manualControl(p.id) && ctl(p.id) && gFire[g] || sg(p)) && sup >= 0) {
+                        fuel[sup] = max(0f, (fuel[sup] ?: 0f) - p.get("rate") * dt)
+                        powered[p.id] = 1f
+                        flame(p, body)
                     } else powered[p.id] = 0f
                 }
                 PartType.PROPELLER -> {
                     val thrP = thrOf(p)
                     val sup = supplyFor(p, LinkType.WIRE, charge)
                     if (sup >= 0 && abs(thrP) > 0.01f) {
-                        f = p.get("thrust") * thrP
-                        charge[sup] = max(0f, (charge[sup] ?: 0f) - p.get("rate") * (p.get("thrust") / 60f) * abs(thrP) * dt)
-                        powered[p.id] = abs(thrP)
+                        val fr = drawCharge(sup, p.get("rate") * (p.get("thrust") / 60f) * abs(thrP) * dt)
+                        f = p.get("thrust") * thrP * fr
+                        powered[p.id] = abs(thrP) * fr
                     } else powered[p.id] = 0f
                 }
                 else -> { // LAUNCHER
@@ -1225,7 +2788,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
                     val fl = max(0f, (flash[p.id] ?: 0f) - dt)
                     flash[p.id] = fl
                     powered[p.id] = if (fl > 0f) 1f else 0f
-                    if ((canAll && gFire[g] || sg(p)) && rl <= 0f && (fuel[p.id] ?: 0f) >= 1f) {
+                    if ((manualControl(p.id) && ctl(p.id) && gFire[g] || sg(p)) && rl <= 0f && (fuel[p.id] ?: 0f) >= 1f) {
                         fuel[p.id] = (fuel[p.id] ?: 0f) - 1f
                         reload[p.id] = p.get("reload")
                         flash[p.id] = 0.12f
@@ -1242,7 +2805,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         for (p in d.parts) {
             if (p.type != PartType.DYNAMITE || p.id in dead) continue
             val g = grp(p)
-            if ((canAll && gDet[g] || sg(p)) && !fuse.containsKey(p.id)) fuse[p.id] = p.get("delay")
+            if ((manualControl(p.id) && ctl(p.id) && gDet[g] || sg(p)) && !fuse.containsKey(p.id)) fuse[p.id] = p.get("delay")
             val f = fuse[p.id] ?: continue
             powered[p.id] = 1f
             if (f <= 0f) {
@@ -1251,12 +2814,90 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             } else fuse[p.id] = f - dt
         }
         toBlow?.forEach { detonate(it) }
+        // Атмосфера планет: сопротивление растёт экспоненциально при снижении высоты.
+        // Газовые гиганты имеют плотную атмосферу, но не твёрдую поверхность.
+        if (d.map == Terrain.SPACE_MAP) {
+            var bodyNode = world.bodyList
+            while (bodyNode != null) {
+                val nextBody = bodyNode.next
+                if (bodyNode.type == BodyType.DYNAMIC && bodyNode.mass > 0f && bodyNode.userData !is CelestialBody) {
+                    val nearest = nearestCelestial(bodyNode.position.x, bodyNode.position.y)
+                    if (nearest != null && nearest.atmosphereHeight > 0f && nearest.surfaceDensity > 0f) {
+                        val altitude = hypot(bodyNode.position.x - nearest.x, bodyNode.position.y - nearest.y).toFloat() - nearest.radius
+                        if (altitude <= nearest.atmosphereHeight && altitude >= -nearest.atmosphereHeight * 2f) {
+                            val density = (nearest.surfaceDensity * kotlin.math.exp(-altitude / nearest.atmosphereScaleHeight.coerceAtLeast(0.1f))).coerceAtMost(500f)
+                            val v = bodyNode.linearVelocity
+                            val speed = hypot(v.x, v.y).toFloat()
+                            if (speed > 0.05f) {
+                                val drag = (0.012f * density * speed * speed).coerceAtMost(bodyNode.mass * speed * 8f)
+                                bodyNode.applyForce(Vec2(-v.x / speed * drag, -v.y / speed * drag), bodyNode.worldCenter)
+                            }
+                            // Нагрев при быстром входе в атмосферу. Это игровая модель
+                            // динамического нагрева: растёт с плотностью и квадратом скорости.
+                            // Урон постепенный, поэтому аппарат может пережить вход при малой скорости.
+                            val dynamicPressure = 0.5f * density * speed * speed
+                            if (dynamicPressure > 250f) {
+                                val heatDamagePerSecond = ((dynamicPressure - 250f) * 0.0005f).coerceAtMost(18f)
+                                val heatDamage = heatDamagePerSecond * dt
+                                val shields = d.parts.filter { shield ->
+                                    shield.type == PartType.HEAT_SHIELD && shield.id !in dead && partBody[shield.id] === bodyNode
+                                }
+                                for (part in d.parts) {
+                                    if (part.id in dead || partBody[part.id] !== bodyNode) continue
+                                    // Щит защищает только детали рядом с собой на том же жёстком теле.
+                                    // Сам щит расходуется, принимая 75% теплового урона защищаемой детали.
+                                    val partPos = partLocal[part.id]
+                                    val shield = if (part.type == PartType.HEAT_SHIELD || partPos == null) null else shields
+                                        .filter { sh ->
+                                            val shPos = partLocal[sh.id] ?: return@filter false
+                                            hypot(partPos.x - shPos.x, partPos.y - shPos.y) <= 2.25f
+                                        }
+                                        .minByOrNull { sh ->
+                                            val shPos = partLocal[sh.id]!!
+                                            hypot(partPos.x - shPos.x, partPos.y - shPos.y)
+                                        }
+                                    if (shield != null) {
+                                        val absorbed = heatDamage * 0.75f
+                                        pendingDmg[shield.id] = (pendingDmg[shield.id] ?: 0f) + absorbed
+                                        pendingDmg[part.id] = (pendingDmg[part.id] ?: 0f) + heatDamage - absorbed
+                                    } else {
+                                        pendingDmg[part.id] = (pendingDmg[part.id] ?: 0f) + heatDamage
+                                    }
+                                }
+                            }
+                            // У газового гиганта нет твёрдой поверхности. По мере погружения
+                            // давление постепенно ломает аппарат; мгновенного уничтожения нет.
+                            if (nearest.name == "Юпитер" && density > 150f) {
+                                val pressureDamagePerSecond = ((density - 150f) * 0.03f).coerceAtMost(24f)
+                                for (part in d.parts) {
+                                    if (part.id !in dead && partBody[part.id] === bodyNode) {
+                                        pendingDmg[part.id] = (pendingDmg[part.id] ?: 0f) + pressureDamagePerSecond * dt
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bodyNode = nextBody
+            }
+        }
+        // парашюты работают только в атмосфере с достаточной плотностью; на Луне купол бесполезен.
         // парашюты: купол раскрывается плавно, сопротивление ~ скорость² (решается неявно,
         // поэтому устойчиво на любой скорости). Тормозится вся машина целиком, без вращающего момента.
         for (p in d.parts) {
             if (p.type != PartType.PARACHUTE || p.id in dead) continue
             val body = partBody[p.id] ?: continue
-            val want = (canAll && gChute[grp(p)]) || sg(p)
+            val chutePos = body.getWorldPoint(partLocal[p.id]!!)
+            val atmosphere = nearestCelestial(chutePos.x, chutePos.y)
+            if (atmosphere == null || atmosphere.atmosphereHeight <= 0f || atmosphere.surfaceDensity < 0.005f) {
+                chuteOpen[p.id] = 0f
+                powered[p.id] = 0f
+                continue
+            }
+            val altitude = hypot(chutePos.x - atmosphere.x, chutePos.y - atmosphere.y).toFloat() - atmosphere.radius
+            val localDensity = atmosphere.surfaceDensity * kotlin.math.exp(-max(0f, altitude) / atmosphere.atmosphereScaleHeight.coerceAtLeast(0.1f))
+            if (localDensity < 0.002f) { chuteOpen[p.id] = 0f; powered[p.id] = 0f; continue }
+            val want = (manualControl(p.id) && ctl(p.id) && gChute[grp(p)]) || sg(p)
             var open = chuteOpen[p.id] ?: 0f
             open = if (want) min(1f, open + dt / 0.6f) else max(0f, open - dt / 0.3f)
             chuteOpen[p.id] = open
@@ -1271,15 +2912,18 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             while (da > 3.1415927f) da -= 6.2831855f
             while (da < -3.1415927f) da += 6.2831855f
             chuteAng[p.id] = ang + da * min(1f, dt * 6f)
+            // слишком быстрый поток рвёт купол (пока он ещё раскрывается или уже раскрыт)
+            if (open > 0.05f && sp > p.get("limit")) { destroyPart(p); continue }
             if (open <= 0.01f || sp < 0.05f) continue
             var mTot = 0f
             val bodies = HashSet<Body>()
+            val mine = carGroup[p.id]
             for (q in d.parts) {
-                if (q.id in dead) continue
+                if (q.id in dead || carGroup[q.id] != mine) continue // тормозится только своя машина (с состыкованными)
                 partBody[q.id]?.let { if (bodies.add(it)) mTot += it.mass }
             }
             if (mTot <= 0f) continue
-            val k = 0.6f * p.get("drag") * open / mTot
+            val k = 0.6f * p.get("drag") * open * localDensity.coerceIn(0f, 3f) / mTot
             val newSp = sp / (1f + k * sp * dt)
             val f = (sp - newSp) / sp
             val dvx = v.x * f
@@ -1294,7 +2938,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         for (l in d.links) {
             if (l.type != LinkType.PISTON || l.id in brokenLinks) continue
             val j = linkJoint[l.id] as? PrismaticJoint ?: continue
-            val btn = if (canAll) gPiston[grp(l)] else 0f
+            val btn = if (manualControl(l.a) && ctl(l)) gPiston[grp(l)] else 0f
             val cmd = if (btn != 0f) btn else (mechCmd(l, true) ?: 0f)
             j.setMaxMotorForce(l.get("force"))
             j.setMotorSpeed(cmd * l.get("speed"))
@@ -1303,7 +2947,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         for (p in d.parts) {
             if (p.type != PartType.GYRO || p.id in dead) continue
             val body = partBody[p.id] ?: continue
-            val on = gGyro[grp(p)] || sg(p)
+            val on = (if (manualControl(p.id) && canAll && !ctl(p.id)) true else if (manualControl(p.id)) gGyro[grp(p)] else true) || sg(p)
             powered[p.id] = if (on) 1f else 0f
             if (!on) continue
             val tq = p.get("torque")
@@ -1321,7 +2965,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         for (l in d.links) {
             if (l.type != LinkType.SERVO || l.id in brokenLinks) continue
             val j = linkJoint[l.id] as? RevoluteJoint ?: continue
-            val btn = if (canAll) gServo[grp(l)] else 0f
+            val btn = if (manualControl(l.a) && ctl(l)) gServo[grp(l)] else 0f
             val target = (if (btn != 0f) btn else (mechCmd(l, false) ?: 0f)) * l.get("angle") * RAD
             val err = target - j.jointAngle
             j.setMaxMotorTorque(l.get("torque"))
@@ -1336,7 +2980,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             val tq = wTorque[hid] ?: 0f
             val ratio = max(0.2f, l.get("ratio"))
             val sgn = if (l.get("dirn") > 0.5f) -1f else 1f
-            if ((brake && canDrive) || sigBraked(hid)) {
+            if ((brake && manualControl(hid) && drv(hid)) || sigBraked(hid)) {
                 j.setMotorSpeed(0f)
                 j.setMaxMotorTorque(BRAKE_TORQUE)
             } else if (tq > 0f) {
@@ -1353,7 +2997,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             val react = j.getMotorTorque(1f / DT)
             if (react != 0f) j.bodyA.applyTorque(REACT_COMP * react)
             val tq = wTorque[id] ?: 0f
-            if ((brake && canDrive) || sigBraked(id)) {
+            if ((brake && manualControl(id) && drv(id)) || sigBraked(id)) {
                 j.setMotorSpeed(0f)
                 j.setMaxMotorTorque(BRAKE_TORQUE)
             } else if (tq > 0f) {
@@ -1370,7 +3014,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             if (!w.isWheel || w.id in dead || wheelJoint.containsKey(w.id)) continue
             val body = partBody[w.id] ?: continue
             val tq = wTorque[w.id] ?: 0f
-            if ((brake && canDrive) || sigBraked(w.id)) {
+            if ((brake && manualControl(w.id) && drv(w.id)) || sigBraked(w.id)) {
                 body.applyTorque(BRAKE_TORQUE * (-body.angularVelocity * 0.5f).coerceIn(-1f, 1f))
             } else if (tq > 0f) {
                 val target = -(wSpeed[w.id] ?: 0f) / tq
@@ -1380,24 +3024,43 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     }
 
     fun step(frameDt: Float) {
-        acc += min(frameDt, 0.05f)
+        // Время ускоряется количеством фиксированных физических шагов, а не увеличением DT.
+        // Это сохраняет устойчивость JBox2D на высоких скоростях.
+        val realDt = min(frameDt.coerceAtLeast(0f), 0.05f)
+        acc += realDt * timeScale
         var n = 0
-        while (acc >= DT && n < 4) {
+        val maxSubSteps = 32
+        while (acc >= DT && n < maxSubSteps) {
             snapshot()
+            sourceDrawn.clear()
+            sourceBudget.clear()
+            powerBudgetFraction.clear()
+            if (d.map == Terrain.SPACE_MAP) {
+                updateCelestialPositions()
+                updateMovingLaunchPlatforms()
+            }
             control(DT)
+            if (d.map == Terrain.SPACE_MAP) applyCelestialGravity()
             world.step(DT, 8, 3)
+            if (d.map == Terrain.SPACE_MAP) {
+                updateCelestialPositions()
+                updateMovingLaunchPlatforms()
+            }
+            transferDockResources()
             processProjectiles()
             processTnt()
             applyDamage() // только после шага: во время шага менять мир нельзя
+            updateCity()
             checkTethers()
             if (dirty) { releaseDocks(); rewire(); dirty = false }
             acc -= DT
             time += DT
             n++
         }
-        if (n == 4) acc = 0f
+        // Не выбрасываем накопленное время: при кратковременной нагрузке симуляция
+        // догонит реальное время следующими кадрами, вместо скачка положения объектов.
         alpha = (acc / DT).coerceIn(0f, 1f)
-        updateDebris(min(frameDt, 0.05f))
+        updateDebris(realDt * timeScale)
     }
 
     private fun snapshot() {
@@ -1453,6 +3116,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         // прочнее деталь — меньше эффективный удар; шины и уже отлетевшие детали терпят больше
         dv *= sqrt(100f / max(10f, maxHp[p.id] ?: 100f))
         if (p.isWheel) dv *= 0.6f
+        if (p.type == PartType.SPIKE || p.type == PartType.SAW) dv *= 0.25f // шипы и пила прочнее того, что ломают
         if (p.id in detached) dv *= 0.6f
         if (dv <= SAFE_DV) return
         pendingDmg[p.id] = (pendingDmg[p.id] ?: 0f) + (dv - SAFE_DV) * DMG_PER_DV
@@ -1545,6 +3209,7 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     private fun destroyPart(p: Part) {
         if (p.id in dead) return
         dead.add(p.id)
+        for ((v, o) in d.virtualOwner) if (o == p.id) dead.add(v)
         brokenParts++
         // динамит, разрушенный ударом, взрывается (если включено «Взрыв от удара»)
         if (p.type == PartType.DYNAMITE && spent.add(p.id) && p.get("impact") > 0.5f) {
@@ -1556,12 +3221,17 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         for (i in 0 until 8) {
             val a = i * 0.785f + (i % 3) * 0.2f
             val sp = 2f + (i % 4)
-            debris.add(Debris(pos.x, pos.y, vel.x * 0.5f + cos(a) * sp, vel.y * 0.5f + sin(a) * sp + 2f, p.type.color, 2.5f))
+            val localKickY = if (d.map == Terrain.SPACE_MAP) 0f else 2f
+            debris.add(Debris(pos.x, pos.y, vel.x * 0.5f + cos(a) * sp, vel.y * 0.5f + sin(a) * sp + localKickY, p.type.color, 2.5f))
         }
         if (p.type == PartType.TANK) fuel[p.id] = 0f
-        if (p.type == PartType.BATTERY) charge[p.id] = 0f
+        if (p.type == PartType.BATTERY || p.type == PartType.RTG || p.type == PartType.SOLAR) charge[p.id] = 0f
+        // связи микросхемы идут через её виртуальные контакты — рвём и их (иначе провода остаются висеть в воздухе)
+        val gone = HashSet<Int>()
+        gone.add(p.id)
+        for ((v, o) in d.virtualOwner) if (o == p.id) gone.add(v)
         for (l in d.links) {
-            if (l.a == p.id || l.b == p.id) brokenLinks.add(l.id)
+            if (l.a in gone || l.b in gone) brokenLinks.add(l.id)
         }
         // колёса, которые держались на этой детали, становятся свободными
         val orphans = ArrayList<Int>()
@@ -1569,29 +3239,101 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         for (w in orphans) wheelHost.remove(w)
         wheelHost.remove(p.id)
         val body = partBody[p.id]
-        if (p.isWheel) {
-            if (body != null) world.destroyBody(body)
-        } else if (body != null) {
-            partFixture.remove(p.id)?.let { body.destroyFixture(it) }
-            splitBody(body)
+        if (body != null) {
+            val worldPos = partPos(p)
+            val oldVel = body.getLinearVelocityFromWorldPoint(worldPos)
+            val wreckDef = BodyDef().also {
+                it.type = BodyType.DYNAMIC
+                it.position.set(worldPos)
+                it.angle = body.angle
+                it.linearVelocity.set(oldVel)
+                it.angularVelocity = body.angularVelocity
+                it.angularDamping = 0.08f
+            }
+            val wreckBody = world.createBody(wreckDef)
+            val wreckFixture = if (p.isWheel) {
+                val shape = CircleShape().also { it.m_radius = p.get("radius") }
+                FixtureDef().also { it.shape = shape; it.density = max(0.1f, p.get("mass")); it.friction = 0.8f; it.restitution = 0.12f }
+            } else fixtureFor(p, Vec2(0f, 0f)).also { it.userData = null }
+            wreckFixture.userData = null
+            wreckFixture.filter.groupIndex = 0 // обломок больше не входит в группу столкновений исходного аппарата
+            wreckBody.createFixture(wreckFixture)
+            wreckage.add(Wreckage(wreckBody, p))
+            if (p.isWheel) {
+                partFixture.remove(p.id)
+                wheelJoint.remove(p.id)
+                if (body !== wreckBody) world.destroyBody(body)
+            } else {
+                partFixture.remove(p.id)?.let { body.destroyFixture(it) }
+                splitBody(body)
+            }
         }
         dirty = true
         say("Сломалось: ${p.type.title}")
     }
 
     private fun updateDebris(dt: Float) {
+        if (dt <= 0f) return
         val bi = booms.iterator()
         while (bi.hasNext()) { val b = bi.next(); b.t += dt; if (b.t > 0.45f) bi.remove() }
-        val iter = debris.iterator()
-        while (iter.hasNext()) {
-            val p = iter.next()
-            p.life -= dt
-            if (p.life <= 0f) { iter.remove(); continue }
-            p.vy -= 9.8f * dt
-            p.x += p.vx * dt
-            p.y += p.vy * dt
-            val gh = Terrain.height(p.x, d.hills, d.map)
-            if (p.y < gh) { p.y = gh; p.vy = -p.vy * 0.4f; p.vx *= 0.7f }
+
+        // Частицы — визуальные, но их движение должно соответствовать карте.
+        // Интегрируем фиксированными короткими шагами, чтобы ×8 не давал туннелирование.
+        var remaining = dt
+        while (remaining > 0.000001f) {
+            val h = min(DT, remaining)
+            val iter = debris.iterator()
+            while (iter.hasNext()) {
+                val p = iter.next()
+                p.life -= h
+                if (p.life <= 0f) { iter.remove(); continue }
+
+                if (d.map == Terrain.SPACE_MAP) {
+                    var ax = 0f
+                    var ay = 0f
+                    for (body in celestialBodies) {
+                        val dx = body.x - p.x
+                        val dy = body.y - p.y
+                        val rawR2 = dx * dx + dy * dy
+                        val r2 = max(rawR2, body.radius * body.radius)
+                        val accel = (body.mu / r2).coerceAtMost(35f)
+                        val invR = 1f / kotlin.math.sqrt(max(rawR2, 0.01f))
+                        ax += dx * invR * accel
+                        ay += dy * invR * accel
+                    }
+                    p.vx += ax * h
+                    p.vy += ay * h
+                    p.x += p.vx * h
+                    p.y += p.vy * h
+
+                    // Упругое отталкивание от физической поверхности небесного тела.
+                    for (body in celestialBodies) {
+                        val dx = p.x - body.x
+                        val dy = p.y - body.y
+                        val distance = hypot(dx, dy)
+                        if (distance < body.radius && distance > 0.0001f) {
+                            val nx = dx / distance
+                            val ny = dy / distance
+                            p.x = body.x + nx * body.radius
+                            p.y = body.y + ny * body.radius
+                            val vn = p.vx * nx + p.vy * ny
+                            if (vn < 0f) {
+                                p.vx -= 1.35f * vn * nx
+                                p.vy -= 1.35f * vn * ny
+                            }
+                            p.vx *= 0.72f
+                            p.vy *= 0.72f
+                        }
+                    }
+                } else {
+                    p.vy -= 9.8f * h
+                    p.x += p.vx * h
+                    p.y += p.vy * h
+                    val gh = Terrain.height(p.x, d.hills, d.map)
+                    if (p.y < gh) { p.y = gh; p.vy = -p.vy * 0.4f; p.vx *= 0.7f }
+                }
+            }
+            remaining -= h
         }
     }
 
@@ -1630,13 +3372,17 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         return pr + (cur - pr) * alpha
     }
 
+    fun wreckagePosition(w: Wreckage): Vec2 = w.body.position
+    fun wreckageAngle(w: Wreckage): Float = w.body.angle
+
     /** Центр машины для камеры (тоже сглаженный). */
     fun centerI(): Vec2 {
         var sx = 0f
         var sy = 0f
         var n = 0
         for (p in d.parts) {
-            if (p.id in dead) continue
+            if (focusPartIds.isNotEmpty() && p.id !in focusPartIds) continue
+            if (p.id in dead || p.type.isStatic() || p.id in d.virtualOwner) continue
             val w = partPosI(p)
             sx += w.x; sy += w.y; n++
         }
@@ -1650,7 +3396,8 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         var sy = 0f
         var n = 0
         for (p in d.parts) {
-            if (p.id in dead) continue
+            if (focusPartIds.isNotEmpty() && p.id !in focusPartIds) continue
+            if (p.id in dead || p.type.isStatic() || p.id in d.virtualOwner) continue
             val w = partPos(p)
             sx += w.x; sy += w.y; n++
         }
@@ -1658,19 +3405,125 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         return lastCenter
     }
 
-    /** Скорость в м/с по x. */
+    /** Модуль средней скорости аппарата, м/с. */
     fun speed(): Float {
+        var vx = 0f
+        var vy = 0f
+        var count = 0
         for (p in d.parts) {
-            if (p.id in dead) continue
-            return partBody[p.id]?.linearVelocity?.x ?: 0f
+            if (focusPartIds.isNotEmpty() && p.id !in focusPartIds) continue
+            if (p.id in dead || p.type.isStatic() || p.id in d.virtualOwner) continue
+            val v = partBody[p.id]?.linearVelocity ?: continue
+            vx += v.x
+            vy += v.y
+            count++
         }
-        return 0f
+        return if (count > 0) hypot(vx / count, vy / count) else 0f
+    }
+
+    /** Орбитальная телеметрия относительно ближайшего небесного тела. */
+    fun spaceFlightReadout(): SpaceFlightReadout? {
+        if (d.map != Terrain.SPACE_MAP || celestialBodies.isEmpty()) return null
+        val craft = center()
+        var vx = 0f
+        var vy = 0f
+        var count = 0
+        for (p in d.parts) {
+            if (focusPartIds.isNotEmpty() && p.id !in focusPartIds) continue
+            if (p.id in dead || p.type.isStatic() || p.id in d.virtualOwner) continue
+            val v = partBody[p.id]?.linearVelocity ?: continue
+            vx += v.x
+            vy += v.y
+            count++
+        }
+        if (count == 0) return null
+        vx /= count
+        vy /= count
+        val target = celestialBodies.minByOrNull {
+            hypot(craft.x - it.x, craft.y - it.y) - it.radius
+        } ?: return null
+        val dx = craft.x - target.x
+        val dy = craft.y - target.y
+        val distance = hypot(dx, dy).coerceAtLeast(target.radius)
+        val bodyVelocity = target.body?.linearVelocity ?: Vec2(0f, 0f)
+        val rvx = vx - bodyVelocity.x
+        val rvy = vy - bodyVelocity.y
+        val radial = (rvx * dx + rvy * dy) / distance
+        val speed2 = rvx * rvx + rvy * rvy
+        val mu = target.mu.coerceAtLeast(0.001f)
+        val angularMomentum = dx * rvy - dy * rvx
+        val specificEnergy = speed2 * 0.5f - mu / distance
+        val orbitBound = specificEnergy < -0.00001f
+        val eccentricity = kotlin.math.sqrt(
+            max(0f, 1f + 2f * specificEnergy * angularMomentum * angularMomentum / (mu * mu))
+        )
+        var periapsisAltitude = Float.POSITIVE_INFINITY
+        var apoapsisAltitude = Float.POSITIVE_INFINITY
+        if (orbitBound) {
+            val semiMajorAxis = -mu / (2f * specificEnergy)
+            periapsisAltitude = (semiMajorAxis * (1f - eccentricity) - target.radius).coerceAtLeast(0f)
+            apoapsisAltitude = (semiMajorAxis * (1f + eccentricity) - target.radius).coerceAtLeast(0f)
+        }
+        // Контакт определяем по реальным контактам JBox2D, а не только по
+        // близости центра аппарата к окружности планеты: это отличает посадку
+        // от пролёта рядом с поверхностью.
+        var surfaceContact = false
+        var contactSpeed = 0f
+        var contactAngularSpeed = 0f
+        for (part in d.parts) {
+            if (focusPartIds.isNotEmpty() && part.id !in focusPartIds) continue
+            if (part.id in dead || part.type.isStatic() || part.id in d.virtualOwner) continue
+            val partBody = partBody[part.id] ?: continue
+            var edge = partBody.contactList
+            while (edge != null) {
+                val otherBody = edge.other
+                val celestial = otherBody.userData as? CelestialBody
+                if (edge.contact.isTouching && celestial === target) {
+                    surfaceContact = true
+                    val planetVelocity = otherBody.linearVelocity
+                    val dvx = partBody.linearVelocity.x - planetVelocity.x
+                    val dvy = partBody.linearVelocity.y - planetVelocity.y
+                    // Оцениваем худшую из контактирующих деталей: одна тихая
+                    // опора не должна маскировать удар другой частью корпуса.
+                    contactSpeed = max(contactSpeed, hypot(dvx, dvy))
+                    contactAngularSpeed = max(contactAngularSpeed, abs(partBody.angularVelocity))
+                }
+                edge = edge.next
+            }
+        }
+        // «Посадка» — устойчивый контакт на малой скорости. Сам факт касания
+        // отдельно показываем, чтобы жёсткое столкновение не выглядело посадкой.
+        val landed = surfaceContact && contactSpeed < 2.0f && contactAngularSpeed < 0.8f
+        return SpaceFlightReadout(
+            target.name,
+            (distance - target.radius).coerceAtLeast(0f),
+            sqrt(speed2),
+            sqrt(mu / distance),
+            sqrt(2f * mu / distance),
+            radial,
+            orbitBound,
+            periapsisAltitude,
+            apoapsisAltitude,
+            eccentricity,
+            surfaceContact,
+            landed,
+            contactSpeed
+        )
     }
 
     fun hpFrac(p: Part): Float = ((hp[p.id] ?: 0f) / (maxHp[p.id] ?: 1f)).coerceIn(0f, 1f)
 
     fun totalFuel(): Pair<Float, Float> = total(fuel, PartType.TANK)
-    fun totalCharge(): Pair<Float, Float> = total(charge, PartType.BATTERY)
+    fun totalCharge(): Pair<Float, Float> {
+        var cur = 0f
+        var cap = 0f
+        for (p in d.parts) {
+            if (p.type != PartType.BATTERY && p.type != PartType.RTG && p.type != PartType.SOLAR) continue
+            cur += charge[p.id] ?: 0f
+            cap += capacity[p.id] ?: 0f
+        }
+        return Pair(cur, cap)
+    }
 
     private fun total(m: HashMap<Int, Float>, t: PartType): Pair<Float, Float> {
         var cur = 0f
@@ -1686,7 +3539,8 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     fun level(p: Part): Float {
         if (p.type == PartType.REGULATOR) return regLvl(p)
         if (p.type == PartType.CHARGESENSOR) {
-            val tot = if (p.get("what") > 0.5f) totalFuel() else totalCharge()
+            val tot = if (p.get("what") > 0.5f) totalForPart(p, fuel, setOf(PartType.TANK, PartType.ROCKET, PartType.LAUNCHER))
+                else totalForPart(p, charge, setOf(PartType.BATTERY, PartType.RTG, PartType.SOLAR))
             return if (tot.second > 0f) (tot.first / tot.second).coerceIn(0f, 1f) else 0f
         }
         val cap = capacity[p.id] ?: return 1f
