@@ -1,0 +1,1696 @@
+package com.example.pigsandbox
+
+import org.jbox2d.callbacks.ContactImpulse
+import org.jbox2d.callbacks.RayCastCallback
+import org.jbox2d.callbacks.ContactListener
+import org.jbox2d.collision.Manifold
+import org.jbox2d.collision.shapes.CircleShape
+import org.jbox2d.collision.shapes.EdgeShape
+import org.jbox2d.collision.shapes.PolygonShape
+import org.jbox2d.common.Vec2
+import org.jbox2d.dynamics.Body
+import org.jbox2d.dynamics.BodyDef
+import org.jbox2d.dynamics.BodyType
+import org.jbox2d.dynamics.Filter
+import org.jbox2d.dynamics.Fixture
+import org.jbox2d.dynamics.FixtureDef
+import org.jbox2d.dynamics.World
+import org.jbox2d.dynamics.contacts.Contact
+import org.jbox2d.dynamics.joints.DistanceJointDef
+import org.jbox2d.dynamics.joints.Joint
+import org.jbox2d.dynamics.joints.PrismaticJoint
+import org.jbox2d.dynamics.joints.PrismaticJointDef
+import org.jbox2d.dynamics.joints.RevoluteJoint
+import org.jbox2d.dynamics.joints.WeldJointDef
+import org.jbox2d.dynamics.joints.RevoluteJointDef
+import org.jbox2d.dynamics.joints.RopeJointDef
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+class MapDef(
+    val name: String,
+    val sky: Int,
+    val dirt: Int,
+    val grass: Int,
+    /** гравитация, которую карта предлагает при выборе (null — не менять) */
+    val gravity: Float?
+)
+
+object Terrain {
+    const val WALL_X = -25f
+
+    val maps = listOf(
+        MapDef("Холмы", 0xFF9AD7F5.toInt(), 0xFF7A5A32.toInt(), 0xFF4CAF50.toInt(), null),
+        MapDef("Равнина с прыжками", 0xFFA8E0F0.toInt(), 0xFF8A6A3A.toInt(), 0xFF66BB6A.toInt(), null),
+        MapDef("Горы", 0xFFB0C4DE.toInt(), 0xFF6B6B6B.toInt(), 0xFF8D9B8F.toInt(), null),
+        MapDef("Трамплины", 0xFFFFD8A8.toInt(), 0xFF8D5524.toInt(), 0xFFE0A030.toInt(), null),
+        MapDef("Ямы и ступени", 0xFFC9BDEB.toInt(), 0xFF5D4037.toInt(), 0xFF7CB342.toInt(), null),
+        MapDef("Лунные кратеры", 0xFF0B0F2B.toInt(), 0xFF8E8E93.toInt(), 0xFFBDBDC2.toInt(), null)
+    )
+
+    private fun smooth(t: Float): Float {
+        val c = t.coerceIn(0f, 1f)
+        return c * c * (3f - 2f * c)
+    }
+
+    /** Пандус: плавный подъём на len метров, затем резкий спад за 3 м. */
+    private fun ramp(u: Float, start: Float, period: Float, rise: Float, len: Float): Float {
+        if (u < start) return 0f
+        val p = (u - start) % period
+        return when {
+            p < len -> rise * (p / len)
+            p < len + 3f -> rise * (1f - (p - len) / 3f)
+            else -> 0f
+        }
+    }
+
+    /** Яма с пологими краями (по 4 м): depth метров вглубь, width метров по дну. */
+    private fun pit(u: Float, start: Float, period: Float, depth: Float, width: Float): Float {
+        if (u < start) return 0f
+        val p = (u - start) % period
+        return when {
+            p < 4f -> -depth * p / 4f
+            p < 4f + width -> -depth
+            p < 8f + width -> -depth * (1f - (p - 4f - width) / 4f)
+            else -> 0f
+        }
+    }
+
+    /**
+     * Высота земли в точке x. До x=18 везде ровная площадка, дальше форма зависит от карты.
+     * hills — общий множитель высоты (настройка «Высота холмов»).
+     */
+    /** Линия земли на ровной площадке: нижняя граница клетки строительства (y = -0.5). */
+    const val GROUND = -0.5f
+
+    fun height(x: Float, hills: Float, map: Int): Float = GROUND + shape(x, hills, map)
+
+    private fun shape(x: Float, hills: Float, map: Int): Float {
+        val u = x - 18f
+        if (u <= 0f) return 0f
+        val k = smooth(u / 30f)
+        val hs = hills / 2.5f
+        return when (map) {
+            1 -> k * (0.3f * hs * sin(0.06f * u) + ramp(u, 40f, 100f, 3f * hs, 14f))
+            2 -> k * hs * (2.2f * sin(0.05f * u) + 1.3f * sin(0.13f * u + 1f) + 0.5f * sin(0.31f * u) + 0.04f * u)
+            3 -> k * ramp(u, 30f, 55f, 4f * hs, 12f)
+            4 -> {
+                val t = u / 25f
+                val whole = kotlin.math.floor(t)
+                val stairs = whole + smooth(((t - whole) * 25f - 21f) / 3f)
+                k * (hs * 0.8f * stairs + pit(u, 60f, 80f, 4f * hs, 8f))
+            }
+            5 -> {
+                val p = (u - 50f) % 70f
+                val c = kotlin.math.abs(p - 20f) / 14f
+                val crater = if (u > 50f && c < 1f) -1.5f * hs * (1f - c) else 0f
+                k * (hs * (1.8f * sin(0.04f * u) + 0.9f * sin(0.11f * u + 2f)) + crater)
+            }
+            else -> k * hills * (0.55f * sin(0.16f * u) + 0.35f * sin(0.07f * u + 1f) + 0.2f * sin(0.41f * u))
+        }
+    }
+}
+
+/** Ракета из ракетницы. */
+class Proj(val body: Body, var life: Float) {
+    var hit = false
+    var blast = 40f
+    var radius = 2.8f
+    var px = 0f
+    var py = 0f
+}
+
+/** Ящик сооружения (подвижный). */
+class SBox(val body: Body, val w: Float, val h: Float, val color: Int, val tnt: Boolean = false) {
+    var boom = false
+    var px = 0f
+    var py = 0f
+    var pa = 0f
+}
+
+/** Вспышка взрыва (только для рисования). */
+class Boom(val x: Float, val y: Float, val r: Float, var t: Float)
+
+/** Осколок сломанной детали (только для рисования). */
+class Debris(var x: Float, var y: Float, var vx: Float, var vy: Float, val color: Int, var life: Float)
+
+class Sim(val d: Design, val needControl: Boolean = true) {
+    companion object {
+        const val DT = 1f / 60f
+        const val BRAKE_TORQUE = 40f
+        const val RAD = 0.0174532925f
+        const val REACT_COMP = 0.8f
+
+        // Пороги удара (эффективный перепад скорости, м/с):
+        /** ниже — деталь не страдает */
+        const val SAFE_DV = 3f
+        /** выше — деталь отлетает от машины */
+        const val DETACH_DV = 6.5f
+        /** выше — деталь ломается совсем */
+        const val BREAK_DV = 12f
+        const val DMG_PER_DV = 15f
+    }
+
+    val world = World(Vec2(0f, -d.gravity))
+    val partBody = HashMap<Int, Body>()
+    val partLocal = HashMap<Int, Vec2>()
+    private val partFixture = HashMap<Int, Fixture>()
+    /** Группа столкновений машины (отрицательная): детали одной машины не сталкиваются друг с другом. */
+    private val carBase = HashMap<Int, Int>()
+    private val carGroup = HashMap<Int, Int>()
+    private var docksChanged = false
+    private fun gi(p: Part): Int = if (d.carHit) (carGroup[p.id] ?: -1) else -1
+    private val wheelJoint = HashMap<Int, RevoluteJoint>()
+    /** колесо -> id детали, на которой оно закреплено (нет записи = колесо свободное) */
+    private val wheelHost = HashMap<Int, Int>()
+    private val linkJoint = HashMap<Int, Joint>()
+    /** Команды по группам 1..4 (индекс 0 не используется). */
+    val gThrottle = FloatArray(5)
+    val gServo = FloatArray(5)
+    val gBoost = BooleanArray(5)
+    val gFire = BooleanArray(5)
+    val gDet = BooleanArray(5)
+    val gChute = BooleanArray(5)
+    /** Поршни: -1 задвинуть, +1 выдвинуть. */
+    val gPiston = FloatArray(5)
+    /** Гироскопы по умолчанию включены. */
+    val gGyro = BooleanArray(5) { true }
+    val gDock = BooleanArray(5)
+    val gTimer = BooleanArray(5)
+    val gSwitch = BooleanArray(5)
+    private val swState = HashMap<Int, Boolean>()
+    private val swPrev = HashMap<Int, Boolean>()
+    private class Dock(val a: Part, val b: Part, val joint: Joint, val group: Int, val strength: Float)
+    private val docks = ArrayList<Dock>()
+    private val fuse = HashMap<Int, Float>()
+    private val chuteOpen = HashMap<Int, Float>()
+    private val chuteAng = HashMap<Int, Float>()
+    private val spent = HashSet<Int>()
+    /** Совместимость: группа 1. */
+    var servoCmd: Float
+        get() = gServo[1]
+        set(v) { gServo[1] = v }
+    var boost: Boolean
+        get() = gBoost[1]
+        set(v) { gBoost[1] = v }
+    val projectiles = ArrayList<Proj>()
+    val sboxes = ArrayList<SBox>()
+    val booms = ArrayList<Boom>()
+    private val reload = HashMap<Int, Float>()
+    private val flash = HashMap<Int, Float>()
+    private val linkLen = HashMap<Int, Float>()
+    private val springLen = HashMap<Int, Float>()
+
+    val fuel = HashMap<Int, Float>()
+    val charge = HashMap<Int, Float>()
+    val capacity = HashMap<Int, Float>()
+    /** Интенсивность работы двигателя 0..1 (для анимации). */
+    val powered = HashMap<Int, Float>()
+
+    // ---- повреждения ----
+    val hp = HashMap<Int, Float>()
+    val maxHp = HashMap<Int, Float>()
+    val dead = HashSet<Int>()
+    val detached = HashSet<Int>()
+    val brokenLinks = HashSet<Int>()
+    val debris = ArrayList<Debris>()
+    private val pendingDmg = HashMap<Int, Float>()
+    private val pendingDv = HashMap<Int, Float>()
+    private var dirty = false
+    private var lastCenter = Vec2(0f, 0f)
+    private val tmp = Vec2()
+    var event = ""
+        private set
+    var eventTime = -100f
+        private set
+    var brokenParts = 0
+        private set
+    var lostParts = 0
+        private set
+
+    var throttle: Float
+        get() = gThrottle[1]
+        set(v) { gThrottle[1] = v }
+    var brake = false
+    var power = 1f
+    var time = 0f
+    var startX = 0f
+    private var acc = 0f
+    /** сдвиг всей машины по x, чтобы центр постройки стоял на стартовой площадке */
+    private var dx = 0f
+
+    // для плавной отрисовки: состояние на предыдущем шаге и доля до следующего
+    private val prevPos = HashMap<Int, Vec2>()
+    private val prevAng = HashMap<Int, Float>()
+    var alpha = 0f
+        private set
+
+    init {
+        buildGround()
+        buildStructs()
+        // нижняя точка машины ставится на землю
+        // Машина появляется ровно там, где построена (координаты постройки = координаты мира).
+        // Поднимаем её только если какая-то деталь оказалась бы внутри земли.
+        var lift = 0f
+        for (p in d.parts) {
+            val r = p.radius()
+            var gh = Terrain.height(p.gx.toFloat(), d.hills, d.map)
+            gh = max(gh, Terrain.height(p.gx - r, d.hills, d.map))
+            gh = max(gh, Terrain.height(p.gx + r, d.hills, d.map))
+            lift = max(lift, gh + 0.03f - (p.gy - r))
+        }
+        computeCars()
+        buildBodies(lift)
+        for (l in d.links) {
+            if (l.type != LinkType.ROTOR) continue
+            val a = partBody[l.a] ?: continue
+            val b = partBody[l.b] ?: continue
+            if (a === b) { say("Ротор склеен с рамой — оставьте зазор между ротором и рамой (кроме ступицы)"); break }
+        }
+        // стыковочные модули, поставленные рядом при сборке, стартуют состыкованными
+        for (p in d.parts) {
+            if (p.type != PartType.DOCK) continue
+            if (d.parts.any { it.type == PartType.DOCK && it !== p && abs(it.gx - p.gx) + abs(it.gy - p.gy) == 1 }) gDock[grp(p)] = true
+        }
+        for (p in d.parts) {
+            val h = p.get("hp")
+            hp[p.id] = h
+            maxHp[p.id] = h
+            if (p.type == PartType.ROCKET) {
+                fuel[p.id] = p.get("burn"); capacity[p.id] = p.get("burn")
+            } else if (p.type == PartType.LAUNCHER) {
+                fuel[p.id] = p.get("ammo").roundToInt().toFloat(); capacity[p.id] = fuel[p.id]!!
+            } else if (p.type == PartType.TANK) {
+                fuel[p.id] = p.get("capacity"); capacity[p.id] = p.get("capacity")
+            } else if (p.type == PartType.BATTERY) {
+                charge[p.id] = p.get("capacity"); capacity[p.id] = p.get("capacity")
+            }
+        }
+        for (l in d.links) {
+            val a = d.part(l.a) ?: continue
+            val b = d.part(l.b) ?: continue
+            linkLen[l.id] = partDist(a, b)
+        }
+        rewire()
+        world.setContactListener(object : ContactListener {
+            override fun beginContact(contact: Contact) {
+                (contact.fixtureA.userData as? Proj)?.hit = true
+                (contact.fixtureB.userData as? Proj)?.hit = true
+            }
+            override fun endContact(contact: Contact) {}
+            override fun preSolve(contact: Contact, oldManifold: Manifold) {}
+            override fun postSolve(contact: Contact, impulse: ContactImpulse) {
+                var sum = 0f
+                for (i in 0 until impulse.count) sum += impulse.normalImpulses[i]
+                hit(contact.fixtureA, sum)
+                hit(contact.fixtureB, sum)
+                (contact.fixtureA.userData as? SBox)?.let { if (it.tnt && sum > 6f) it.boom = true }
+                (contact.fixtureB.userData as? SBox)?.let { if (it.tnt && sum > 6f) it.boom = true }
+            }
+        })
+        startX = center().x
+    }
+
+    // ---------------- построение ----------------
+
+    private fun buildGround() {
+        val ground = world.createBody(BodyDef())
+        var x = Terrain.WALL_X
+        while (x < 1500f) {
+            val e = EdgeShape()
+            e.set(Vec2(x, Terrain.height(x, d.hills, d.map)), Vec2(x + 1f, Terrain.height(x + 1f, d.hills, d.map)))
+            val fd = FixtureDef()
+            fd.shape = e
+            fd.friction = 0.9f
+            ground.createFixture(fd)
+            x += 1f
+        }
+        val wall = EdgeShape()
+        wall.set(Vec2(Terrain.WALL_X, 0f), Vec2(Terrain.WALL_X, 40f))
+        val wd = FixtureDef()
+        wd.shape = wall
+        wd.friction = 0.5f
+        ground.createFixture(wd)
+    }
+
+    private fun buildStructs() {
+        for (st in d.structs) {
+            val sc = st.scale()
+            val fl = if (st.flip) -1f else 1f
+            val base = Structs.baseY(st, d.hills, d.map) + 0.02f
+            val poly = Structs.poly(st.type, st.y > 0.01f)
+            if (poly != null) {
+                val body = world.createBody(BodyDef())
+                for (i in poly.indices) {
+                    val a = poly[i]
+                    val b = poly[(i + 1) % poly.size]
+                    val e = EdgeShape()
+                    e.set(Vec2(st.x + a[0] * sc * fl, base - 0.02f + a[1] * sc), Vec2(st.x + b[0] * sc * fl, base - 0.02f + b[1] * sc))
+                    val fd = FixtureDef()
+                    fd.shape = e
+                    fd.friction = 0.9f
+                    fd.restitution = st.type.bounce
+                    body.createFixture(fd)
+                }
+            } else {
+                for (r in Structs.boxes(st.type)) {
+                    val bd = BodyDef()
+                    bd.type = BodyType.DYNAMIC
+                    bd.position.set(st.x + r[0] * sc * fl, base + r[1] * sc)
+                    val body = world.createBody(bd)
+                    val s = PolygonShape()
+                    s.setAsBox(r[2] / 2f * sc, r[3] / 2f * sc)
+                    val fd = FixtureDef()
+                    fd.shape = s
+                    fd.density = 1.2f
+                    fd.friction = 0.6f
+                    fd.restitution = 0.05f
+                    val sb = SBox(body, r[2] * sc, r[3] * sc, st.type.color, st.type.explosive)
+                    fd.userData = sb
+                    body.createFixture(fd)
+                    sb.px = body.position.x; sb.py = body.position.y; sb.pa = body.angle
+                    sboxes.add(sb)
+                }
+            }
+        }
+    }
+
+    /** Делит детали на отдельные машины: соседи по сетке и любые связи (кроме сигнальных) — одна машина. */
+    private fun computeCars() {
+        carBase.clear(); carGroup.clear()
+        val parent = HashMap<Int, Int>()
+        for (p in d.parts) parent[p.id] = p.id
+        fun find(i: Int): Int {
+            var r = i
+            var pr = parent[r] ?: r
+            while (pr != r) { r = pr; pr = parent[r] ?: r }
+            return r
+        }
+        fun union(a: Int, b: Int) { parent[find(a)] = find(b) }
+        for (a in d.parts) for (b in d.parts) if (a.id < b.id && abs(a.gx - b.gx) + abs(a.gy - b.gy) == 1) union(a.id, b.id)
+        for (l in d.links) if (l.type != LinkType.SIGNAL && parent.containsKey(l.a) && parent.containsKey(l.b)) union(l.a, l.b)
+        val idx = HashMap<Int, Int>()
+        for (p in d.parts) {
+            val r = find(p.id)
+            val g = idx.getOrPut(r) { -(idx.size + 1) }
+            carBase[p.id] = g
+            carGroup[p.id] = g
+        }
+    }
+
+    /** Состыкованные машины считаются одной (не толкают друг друга); расцепились — снова разные. */
+    private fun refreshCarGroups() {
+        docksChanged = false
+        if (!d.carHit) return
+        val rep = HashMap<Int, Int>()
+        fun find(g: Int): Int { var r = g; while (true) { val n = rep[r] ?: return r; r = n } }
+        for (dk in docks) {
+            val ga = find(carBase[dk.a.id] ?: continue)
+            val gb = find(carBase[dk.b.id] ?: continue)
+            if (ga != gb) rep[gb] = ga
+        }
+        for (p in d.parts) {
+            val g = find(carBase[p.id] ?: continue)
+            if (carGroup[p.id] == g) continue
+            carGroup[p.id] = g
+            val f = partFixture[p.id] ?: continue
+            val fl = Filter()
+            fl.groupIndex = g
+            f.filterData = fl
+        }
+    }
+
+    private fun fixtureFor(p: Part, c: Vec2): FixtureDef {
+        val fd = FixtureDef()
+        val area: Float
+        if (p.type == PartType.PIG) {
+            val s = CircleShape()
+            s.m_radius = 0.45f
+            s.m_p.set(c)
+            fd.shape = s
+            area = 3.1415927f * 0.45f * 0.45f
+        } else {
+            val s = PolygonShape()
+            // низ чуть приподнят: колесо на одном уровне с блоком должно касаться земли раньше корпуса
+            s.setAsBox(0.5f, 0.47f, Vec2(c.x, c.y + 0.03f), 0f)
+            fd.shape = s
+            area = 1f
+        }
+        fd.density = p.get("mass") / area
+        fd.friction = 0.12f // корпус скользит: колесо на одном уровне с блоком не должно тормозиться об землю
+        fd.restitution = 0.05f
+        fd.filter.groupIndex = gi(p) // детали машины не сталкиваются друг с другом
+        fd.userData = p
+        return fd
+    }
+
+    /** Группы соседних (по сетке) деталей. */
+    private fun components(ps: List<Part>): List<List<Part>> {
+        val parent = HashMap<Int, Int>()
+        for (p in ps) parent[p.id] = p.id
+        fun find(i: Int): Int {
+            var r = i
+            var pr = parent[r] ?: r
+            while (pr != r) { r = pr; pr = parent[r] ?: r }
+            return r
+        }
+        for (a in ps) for (b in ps) {
+            // два стыковочных модуля рядом не склеиваются: они состыкованы (см. updateDocks)
+            if (a.type == PartType.DOCK && b.type == PartType.DOCK) continue
+            // ступицы клеятся отдельно (ниже): у них есть ротор, который крутится
+            if (a.type == PartType.HUBMOTOR || b.type == PartType.HUBMOTOR) continue
+            if (a.id < b.id && abs(a.gx - b.gx) + abs(a.gy - b.gy) == 1) parent[find(a.id)] = find(b.id)
+        }
+        // Мотор-ступица склеивается с соседями-рамой, но НЕ с деталями своего ротора
+        // (ротор = всё, что склеено с деталью, подключённой связью «Ротор»).
+        if (ps.any { it.type == PartType.HUBMOTOR }) {
+            val snap = HashMap<Int, Int>()
+            for (p in ps) snap[p.id] = find(p.id)
+            for (h in ps) {
+                if (h.type != PartType.HUBMOTOR) continue
+                val rotor = HashSet<Int>()
+                for (l in d.links) if (l.type == LinkType.ROTOR && l.a == h.id) snap[l.b]?.let { rotor.add(it) }
+                var merged = false
+                for (n in ps) {
+                    if (n === h || abs(n.gx - h.gx) + abs(n.gy - h.gy) != 1) continue
+                    if (n.type != PartType.HUBMOTOR && snap[n.id] in rotor) continue
+                    parent[find(h.id)] = find(n.id)
+                    merged = true
+                }
+                if (!merged) {
+                    // ротор и рама склеены в одно целое (ротор касается рамы не только ступицей):
+                    // ступица остаётся в машине, а ротор просто не крутится
+                    val direct = HashSet<Int>()
+                    for (l in d.links) if (l.type == LinkType.ROTOR && l.a == h.id) direct.add(l.b)
+                    for (n in ps) {
+                        if (n === h || abs(n.gx - h.gx) + abs(n.gy - h.gy) != 1 || n.id in direct) continue
+                        parent[find(h.id)] = find(n.id)
+                    }
+                }
+            }
+        }
+        return ps.groupBy { find(it.id) }.values.toList()
+    }
+
+    private fun buildBodies(offY: Float) {
+        val solid = d.parts.filter { !it.isWheel }
+        for (g in components(solid)) {
+            val o = g[0]
+            val bd = BodyDef()
+            bd.type = BodyType.DYNAMIC
+            bd.position.set(o.gx + dx, o.gy + offY)
+            bd.angularDamping = 0.05f
+            val body = world.createBody(bd)
+            for (p in g) {
+                val c = Vec2((p.gx - o.gx).toFloat(), (p.gy - o.gy).toFloat())
+                partFixture[p.id] = body.createFixture(fixtureFor(p, c))
+                partBody[p.id] = body
+                partLocal[p.id] = c
+            }
+        }
+        for (w in d.parts) {
+            if (!w.isWheel) continue
+            val r = w.get("radius")
+            val bd = BodyDef()
+            bd.type = BodyType.DYNAMIC
+            bd.position.set(w.gx + dx, w.gy + offY)
+            bd.angularDamping = 0.02f
+            val body = world.createBody(bd)
+            val s = CircleShape()
+            s.m_radius = r
+            val fd = FixtureDef()
+            fd.shape = s
+            fd.density = w.get("mass") / (3.1415927f * r * r)
+            fd.friction = w.get("friction")
+            fd.restitution = 0.15f
+            fd.filter.groupIndex = gi(w)
+            fd.userData = w
+            partFixture[w.id] = body.createFixture(fd)
+            partBody[w.id] = body
+            partLocal[w.id] = Vec2(0f, 0f)
+            val hostPart = d.attachFor(w)
+            if (hostPart != null) wheelHost[w.id] = hostPart.id
+        }
+    }
+
+    // ---------------- соединения ----------------
+
+    private fun jointAlive(j: Joint): Boolean {
+        var x: Joint? = world.jointList
+        while (x != null) {
+            if (x === j) return true
+            x = x.next
+        }
+        return false
+    }
+
+    private fun destroyJointSafe(j: Joint) {
+        if (jointAlive(j)) world.destroyJoint(j)
+    }
+
+    private fun partDist(a: Part, b: Part): Float {
+        val dx = (a.gx - b.gx).toFloat()
+        val dy = (a.gy - b.gy).toFloat()
+        return sqrt(dx * dx + dy * dy)
+    }
+
+    /** Пересоздаёт все соединения по текущему положению тел (после отрыва/поломки деталей). */
+    private fun rewire() {
+        for (j in wheelJoint.values) destroyJointSafe(j)
+        wheelJoint.clear()
+        for (j in linkJoint.values) destroyJointSafe(j)
+        linkJoint.clear()
+        for ((wid, hid) in wheelHost) {
+            val body = partBody[wid] ?: continue
+            val host = partBody[hid] ?: continue
+            if (wid in dead || hid in dead) continue
+            val jd = RevoluteJointDef()
+            jd.initialize(host, body, Vec2(body.position))
+            jd.enableMotor = true
+            jd.motorSpeed = 0f
+            jd.maxMotorTorque = 0f
+            wheelJoint[wid] = world.createJoint(jd) as RevoluteJoint
+        }
+        for (l in d.links) makeLinkJoint(l)
+    }
+
+    private fun makeLinkJoint(l: Link) {
+        if (l.id in brokenLinks) return
+        val pa = d.part(l.a) ?: return
+        val pb = d.part(l.b) ?: return
+        if (pa.id in dead || pb.id in dead) return
+        val ba = partBody[pa.id] ?: return
+        val bb = partBody[pb.id] ?: return
+        if (ba === bb) return
+        val wa = ba.getWorldPoint(partLocal[pa.id]!!)
+        val wb = bb.getWorldPoint(partLocal[pb.id]!!)
+        val dx = wa.x - wb.x
+        val dy = wa.y - wb.y
+        val dist = sqrt(dx * dx + dy * dy)
+        when (l.type) {
+            LinkType.SPRING -> {
+                val j = DistanceJointDef()
+                j.initialize(ba, bb, wa, wb)
+                j.length = springLen.getOrPut(l.id) { max(0.1f, dist * l.get("pre")) }
+                j.frequencyHz = l.get("freq")
+                j.dampingRatio = l.get("damp")
+                linkJoint[l.id] = world.createJoint(j)
+            }
+            LinkType.HINGE -> {
+                val j = RevoluteJointDef()
+                j.initialize(ba, bb, wa)
+                val lim = l.get("limit")
+                if (lim < 179f) {
+                    j.enableLimit = true
+                    j.lowerAngle = -lim * RAD
+                    j.upperAngle = lim * RAD
+                }
+                linkJoint[l.id] = world.createJoint(j)
+            }
+            LinkType.PISTON -> {
+                val j = PrismaticJointDef()
+                val ax = if (dist > 0.05f) Vec2(-dx / dist, -dy / dist) else Vec2(1f, 0f)
+                j.initialize(ba, bb, wa, ax)
+                j.enableLimit = true
+                j.lowerTranslation = 0f
+                j.upperTranslation = l.get("stroke")
+                j.enableMotor = true
+                j.maxMotorForce = l.get("force")
+                j.motorSpeed = 0f
+                linkJoint[l.id] = world.createJoint(j)
+            }
+            LinkType.SERVO -> {
+                val j = RevoluteJointDef()
+                j.initialize(ba, bb, wa)
+                val lim = abs(l.get("angle"))
+                j.enableLimit = true
+                j.lowerAngle = -lim * RAD
+                j.upperAngle = lim * RAD
+                j.enableMotor = true
+                j.maxMotorTorque = l.get("torque")
+                j.motorSpeed = 0f
+                linkJoint[l.id] = world.createJoint(j)
+            }
+            LinkType.SHAFT -> {
+                // Вал — жёсткий стержень постоянной длины. Он нужен физически только для колеса,
+                // которое не закреплено на раме: такое колесо едет за машиной на валу.
+                // и для колеса, закреплённого на ДРУГОМ теле (не на том, где двигатель):
+                // вал держит расстояние, колесо тащит двигатель за собой
+                val hostBody = wheelHost[pb.id]?.let { partBody[it] }
+                if ((hostBody == null || hostBody !== ba) && dist > 0.05f) {
+                    val j = DistanceJointDef()
+                    j.initialize(ba, bb, wa, wb)
+                    j.frequencyHz = 0f
+                    j.dampingRatio = 0f
+                    linkJoint[l.id] = world.createJoint(j)
+                }
+            }
+            LinkType.ROTOR -> {
+                // ось в центре ступицы (pa — ступица): ротор вращается вокруг неё мотором
+                val j = RevoluteJointDef()
+                j.initialize(ba, bb, wa)
+                j.enableMotor = true
+                j.maxMotorTorque = 0f
+                j.motorSpeed = 0f
+                linkJoint[l.id] = world.createJoint(j)
+            }
+            LinkType.SIGNAL -> {} // логическая связь, физики нет
+            LinkType.HOSE, LinkType.WIRE, LinkType.CABLE -> {
+                // Шланг и провод — верёвка: не растягивается, но может провисать.
+                val j = RopeJointDef()
+                j.bodyA = ba
+                j.bodyB = bb
+                j.localAnchorA.set(ba.getLocalPoint(wa))
+                j.localAnchorB.set(bb.getLocalPoint(wb))
+                j.maxLength = max(linkLen[l.id] ?: 0f, dist)
+                linkJoint[l.id] = world.createJoint(j)
+            }
+        }
+    }
+
+    private fun linkIs(l: Link, want: LinkType) = l.type == want || (want == LinkType.WIRE && l.type == LinkType.CABLE)
+
+    /** Лебёдка: трос выдаётся при натяжении и сматывается при провисании. */
+    private fun updateWinches(dt: Float) {
+        for (l in d.links) {
+            if (l.type != LinkType.CABLE || l.id in brokenLinks) continue
+            val j = linkJoint[l.id] as? org.jbox2d.dynamics.joints.RopeJoint ?: continue
+            val pa = Vec2(); val pb = Vec2()
+            j.getAnchorA(pa); j.getAnchorB(pb)
+            val dist = sqrt((pa.x - pb.x) * (pa.x - pb.x) + (pa.y - pb.y) * (pa.y - pb.y))
+            val len = j.maxLength
+            val top = l.get("maxlen")
+            val target = dist + 0.15f // небольшой запас впереди: трос идёт за механизмом
+            if (len < target) j.maxLength = min(top, target)
+            else if (len > target) j.maxLength = max(target, len - 4f * dt)
+        }
+    }
+
+    private fun isTether(t: LinkType) = t == LinkType.SHAFT || t == LinkType.HOSE || t == LinkType.WIRE || t == LinkType.CABLE
+
+    /** Вал/шланг/провод рвутся, если натяжение больше их прочности. */
+    private fun checkTethers() {
+        var broke: ArrayList<Link>? = null
+        for (l in d.links) {
+            if (!isTether(l.type) || l.id in brokenLinks) continue
+            val j = linkJoint[l.id] ?: continue
+            j.getReactionForce(1f / DT, tmp)
+            if (tmp.length() > l.get("strength")) {
+                if (broke == null) broke = ArrayList()
+                broke.add(l)
+            }
+        }
+        if (broke != null) for (l in broke) breakLink(l)
+        // вал без жёсткого соединения (колесо на подвеске): рвётся при сильном растяжении
+        for (l in d.links) {
+            if (l.type != LinkType.SHAFT || l.id in brokenLinks || linkJoint.containsKey(l.id)) continue
+            val len = linkLen[l.id] ?: continue
+            val a = d.part(l.a) ?: continue
+            val b = d.part(l.b) ?: continue
+            if (a.id in dead || b.id in dead) continue
+            val pa = partPos(a)
+            val pb = partPos(b)
+            val dx = pa.x - pb.x
+            val dy = pa.y - pb.y
+            if (sqrt(dx * dx + dy * dy) > len * 1.6f + 0.4f) breakLink(l)
+        }
+    }
+
+    private fun breakLink(l: Link) {
+        if (!brokenLinks.add(l.id)) return
+        linkJoint.remove(l.id)?.let { destroyJointSafe(it) }
+        val a = d.part(l.a)
+        val b = d.part(l.b)
+        if (a != null && b != null) {
+            val pa = partPos(a)
+            val pb = partPos(b)
+            for (i in 0 until 3) {
+                debris.add(Debris((pa.x + pb.x) / 2f, (pa.y + pb.y) / 2f, (i - 1) * 1.5f, 2f, l.type.color, 1.5f))
+            }
+        }
+        say("Оборвалось: ${l.type.title}")
+    }
+
+    // ---------------- управление ----------------
+
+    private fun grp(p: Part): Int = p.get("group").roundToInt().coerceIn(1, 4)
+    private fun grp(l: Link): Int = l.get("group").roundToInt().coerceIn(1, 4)
+    private fun thrOf(p: Part): Float =
+        sigOn[p.id]?.let { if (abs(it) < 0.01f) 0.01f else it } ?: if (canDrive) gThrottle[grp(p)] * power else 0f
+    private fun sg(p: Part): Boolean = sigOn.containsKey(p.id)
+
+    /** Цель сигнала → газ/значение от датчиков в этом шаге. */
+    private val sigOn = HashMap<Int, Float>()
+
+    private fun senseRay(s: Part, body: Body): Boolean {
+        val a = body.angle + s.dirDeg() * RAD
+        val dirV = Vec2(cos(a), sin(a))
+        val p1 = body.getWorldPoint(partLocal[s.id]!!) // из центра: видит и землю вплотную
+        val p2 = p1.add(dirV.mul(s.get("range") + 0.5f)) // дальность считается от края детали, как и раньше
+        var hit = false
+        world.raycast(object : RayCastCallback {
+            override fun reportFixture(f: Fixture, point: Vec2, normal: Vec2, fraction: Float): Float {
+                val ud = f.userData
+                if (ud is Part || ud is Proj || f.isSensor) return -1f
+                hit = true
+                return 0f
+            }
+        }, p1, p2)
+        return hit
+    }
+
+    private fun angleCond(s: Part, body: Body): Boolean {
+        val deg = Math.IEEEremainder(body.angle * 57.29578, 360.0).toFloat()
+        val th = s.get("angle")
+        return when (s.get("mode").roundToInt()) {
+            1 -> deg > th
+            2 -> deg < th
+            else -> abs(Math.IEEEremainder((deg - th).toDouble(), 360.0)).toFloat() <= s.get("tol")
+        }
+    }
+
+    private val sigTargets = HashSet<Int>()
+    private val sigBrake = HashSet<Int>()
+
+    /** Колесо тормозится сигналом: напрямую или через вал от двигателя, которому дан «Тормоз». */
+    private fun sigBraked(wid: Int): Boolean {
+        if (sigBrake.isEmpty()) return false
+        if (wid in sigBrake) return true
+        for (l in d.links) if (l.type == LinkType.SHAFT && l.b == wid && l.a in sigBrake && l.id !in brokenLinks) return true
+        return false
+    }
+    private val mechLast = HashMap<Int, Float>()
+
+    /** Команда для серво/поршня от сигнала (-1..1) или null, если сигнал к ним не подключён. */
+    private fun mechCmd(l: Link, piston: Boolean): Float? {
+        val t = if (l.a in sigTargets) l.a else if (l.b in sigTargets) l.b else return null
+        val tp = d.part(t) ?: return null
+        val on = sigOn.containsKey(t)
+        val box = tp.type == PartType.SIGNALBOX
+        val sgn = if ((sigOn[t] ?: 1f) >= 0f) 1f else -1f // реверс на связи разворачивает действие
+        val act = if (box) (if (tp.get("act") > 0.5f) -sgn else sgn) else sgn
+        val hold = box && tp.get("hold") > 0.5f
+        if (on) { mechLast[l.id] = act; return act }
+        return if (piston) (if (hold) 0f else -act) else (if (hold) (mechLast[l.id] ?: 0f) else 0f)
+    }
+
+    private val tTime = HashMap<Int, Float>()
+    private val tPrev = HashMap<Int, Boolean>()
+
+    private fun emit(src: Part, on: Boolean, scale: Float = 1f, flip: Boolean = false) {
+        for (l in d.links) {
+            if (l.type != LinkType.SIGNAL || l.a != src.id || l.id in brokenLinks) continue
+            if (on != (l.get("invert") > 0.5f)) {
+                val act = l.get("act").roundToInt()
+                if (act == 2) sigBrake.add(l.b) else {
+                    val old = sigOn[l.b]
+                    val v = (if (act == 1) -1f else 1f) * (if (flip) -1f else 1f) * scale
+                    // реверс сильнее газа; из двух газов берём больший
+                    if (old == null || (v < 0f && old > 0f) || (v * old > 0f && abs(v) > abs(old))) sigOn[l.b] = v
+                }
+            }
+        }
+    }
+
+    private val regLevel = HashMap<Int, Float>()
+    private fun regLvl(p: Part): Float = regLevel.getOrPut(p.id) { p.get("level") / 100f }
+
+    /** Кнопки РЕГ−/РЕГ+: меняют мощность всех регуляторов группы. */
+    fun adjustReg(group: Int, delta: Float) {
+        for (p in d.parts) if (p.type == PartType.REGULATOR && grp(p) == group)
+            regLevel[p.id] = (regLvl(p) + delta).coerceIn(0f, 1f)
+    }
+
+    private fun updateSwitches() {
+        for (p in d.parts) {
+            if (p.type != PartType.SWITCH) continue
+            if (p.id in dead) { powered[p.id] = 0f; continue }
+            val pressed = canAll && gSwitch[grp(p)]
+            val rising = pressed && swPrev[p.id] != true
+            swPrev[p.id] = pressed
+            val on = if (p.get("mode") < 0.5f) pressed else {
+                if (rising) swState[p.id] = swState[p.id] != true
+                swState[p.id] == true
+            }
+            powered[p.id] = if (on) 1f else 0f
+            emit(p, on)
+        }
+    }
+
+    private fun updateRegulators() {
+        for (p in d.parts) {
+            if (p.type != PartType.REGULATOR) continue
+            if (p.id in dead) { powered[p.id] = 0f; continue }
+            val inp = sigOn[p.id]
+            powered[p.id] = if (inp != null) 1f else 0f
+            emit(p, inp != null, regLvl(p), inp != null && inp < 0f)
+        }
+    }
+
+    private fun updateTimers() {
+        for (t in d.parts) {
+            if (t.type != PartType.TIMER) continue
+            if (t.id in dead) { powered[t.id] = 0f; continue }
+            val inp = sigOn.containsKey(t.id) || (canAll && gTimer[grp(t)])
+            val rising = inp && tPrev[t.id] != true
+            tPrev[t.id] = inp
+            if (rising) tTime[t.id] = 0f
+            val dur = t.get("time")
+            val pulse = t.get("mode") < 0.5f
+            var out = false
+            var running = false
+            val el = tTime[t.id]
+            if (el != null) {
+                val e2 = el + DT
+                tTime[t.id] = e2
+                if (pulse) {
+                    out = e2 < dur
+                    if (!out) tTime.remove(t.id)
+                } else {
+                    out = e2 >= dur
+                    running = !out
+                }
+            }
+            powered[t.id] = if (out) 1f else if (running) 0.5f else 0f
+            emit(t, out)
+        }
+    }
+
+    private fun updateSensors() {
+        sigOn.clear()
+        sigBrake.clear()
+        sigTargets.clear()
+        for (l in d.links) if (l.type == LinkType.SIGNAL && l.id !in brokenLinks) sigTargets.add(l.b)
+        for (s in d.parts) {
+            if (!s.type.isSensor()) continue
+            if (s.id in dead) { powered[s.id] = 0f; continue }
+            val body = partBody[s.id] ?: continue
+            val on = when (s.type) {
+                PartType.SENSOR -> senseRay(s, body)
+                PartType.ALTSENSOR -> {
+                    val pw = body.getWorldPoint(partLocal[s.id]!!)
+                    val h = pw.y - Terrain.height(pw.x, d.hills, d.map) - 0.5f
+                    if (s.get("mode") < 0.5f) h > s.get("height") else h < s.get("height")
+                }
+                PartType.SPEEDSENSOR -> {
+                    val sp = body.linearVelocity.length()
+                    if (s.get("mode") < 0.5f) sp > s.get("speed") else sp < s.get("speed")
+                }
+                PartType.CHARGESENSOR -> {
+                    val tot = if (s.get("what") > 0.5f) totalFuel() else totalCharge()
+                    val pct = if (tot.second > 0f) tot.first / tot.second * 100f else 0f
+                    if (s.get("mode") < 0.5f) pct < s.get("level") else pct > s.get("level")
+                }
+                else -> angleCond(s, body)
+            }
+            powered[s.id] = if (on) 1f else 0f
+            emit(s, on)
+        }
+        updateSwitches()
+        updateTimers()
+        updateRegulators()
+        for (t in sigTargets) {
+            val tp = d.part(t) ?: continue
+            if (tp.type == PartType.SIGNALBOX) powered[t] = if (sigOn.containsKey(t)) 1f else 0f
+        }
+    }
+
+    /** Id источника (бак/батарея), подключённого связью want к детали src и ещё не пустого; иначе -1. */
+    private fun supplyFor(src: Part, want: LinkType, store: HashMap<Int, Float>): Int {
+        for (l in d.links) {
+            if (!linkIs(l, want) || l.id in brokenLinks) continue
+            val other = if (l.a == src.id) l.b else if (l.b == src.id) l.a else continue
+            if (other in dead) continue
+            if ((store[other] ?: 0f) > 0f) return other
+        }
+        return -1
+    }
+
+    private fun fire(p: Part, body: Body) {
+        val a = body.angle + p.dirDeg() * RAD
+        val dirV = Vec2(cos(a), sin(a))
+        val c0 = body.getWorldPoint(partLocal[p.id]!!)
+        var pos = c0.add(dirV.mul(0.75f))
+        // стреляем в упор в землю или стену: снаряд не должен появиться внутри препятствия
+        var wallHit: Vec2? = null
+        world.raycast(object : RayCastCallback {
+            override fun reportFixture(f: Fixture, point: Vec2, normal: Vec2, fraction: Float): Float {
+                val ud = f.userData
+                if ((ud is Part && (!d.carHit || gi(ud) == gi(p))) || ud is Proj) return -1f
+                wallHit = Vec2(point)
+                return fraction
+            }
+        }, c0, pos)
+        wallHit?.let { pos = it.sub(dirV.mul(0.03f)) }
+        val bd = BodyDef()
+        bd.type = BodyType.DYNAMIC
+        bd.position.set(pos)
+        bd.angle = a
+        bd.bullet = true
+        bd.gravityScale = 0.35f
+        val pb = world.createBody(bd)
+        val sh = CircleShape()
+        sh.m_radius = 0.13f
+        val fd = FixtureDef()
+        fd.shape = sh
+        fd.density = 0.3f / (3.1415927f * 0.13f * 0.13f)
+        fd.restitution = 0f
+        fd.filter.groupIndex = gi(p) // не задевает свою машину
+        val pr = Proj(pb, 5f)
+        pr.blast = p.get("blast")
+        pr.radius = p.get("radius")
+        pr.px = pos.x; pr.py = pos.y
+        if (wallHit != null) pr.hit = true
+        fd.userData = pr
+        pb.createFixture(fd)
+        val sp = p.get("speed")
+        val v = body.getLinearVelocityFromWorldPoint(pos)
+        pb.linearVelocity = Vec2(v.x + dirV.x * sp, v.y + dirV.y * sp)
+        projectiles.add(pr)
+        // отдача
+        body.applyLinearImpulse(dirV.mul(-pb.mass * sp * 0.5f), body.getWorldPoint(partLocal[p.id]!!))
+    }
+
+    /** Взрыв: толкает все тела вокруг и бьёт детали машины. Вызывать только вне шага мира. */
+    private fun explode(pos: Vec2, radius: Float, blast: Float) {
+        booms.add(Boom(pos.x, pos.y, radius, 0f))
+        var b: Body? = world.bodyList
+        while (b != null) {
+            if (b.type == BodyType.DYNAMIC && b.isActive) {
+                val dx = b.worldCenter.x - pos.x
+                val dy = b.worldCenter.y - pos.y
+                val dist = sqrt(dx * dx + dy * dy)
+                if (dist < radius) {
+                    val k = 1f - dist / radius
+                    val nx = if (dist > 0.01f) dx / dist else 0f
+                    val ny = if (dist > 0.01f) dy / dist else 1f
+                    val imp = blast * k
+                    b.applyLinearImpulse(Vec2(nx * imp, ny * imp + imp * 0.25f), b.worldCenter)
+                    var f: Fixture? = b.fixtureList
+                    while (f != null) {
+                        if (f.userData is Part) hit(f, imp * 1.2f)
+                        f = f.next
+                    }
+                }
+            }
+            b = b.next
+        }
+    }
+
+    /** Динамит, получивший сильный удар, взрывается; взрыв заставляет соседний динамит сдетонировать. */
+    private fun detonate(p: Part) {
+        if (p.id in dead) return
+        spent.add(p.id)
+        val pos = partPos(p)
+        explode(pos, p.get("radius"), p.get("blast"))
+        destroyPart(p)
+        say("Взрыв!")
+    }
+
+    private fun releaseDocks() {
+        for (dk in docks) destroyJointSafe(dk.joint)
+        docks.clear()
+        refreshCarGroups()
+    }
+
+    /** Стыковка: притяжение, захват и расцепление. Вызывается вне шага мира. */
+    private fun dockAdj(a: Part, b: Part) = abs(a.gx - b.gx) + abs(a.gy - b.gy) == 1
+
+    private fun updateDocks() {
+        val it = docks.iterator()
+        while (it.hasNext()) {
+            val dk = it.next()
+            var release = !((canAll || dockAdj(dk.a, dk.b)) && gDock[dk.group]) || dk.a.id in dead || dk.b.id in dead || !jointAlive(dk.joint)
+            if (!release) {
+                dk.joint.getReactionForce(1f / DT, tmp)
+                if (tmp.length() > dk.strength) { release = true; say("Сцепка оборвалась") }
+            }
+            if (release) { destroyJointSafe(dk.joint); it.remove(); docksChanged = true }
+        }
+        val ds = d.parts.filter { it.type == PartType.DOCK && it.id !in dead && gDock[grp(it)] }
+        if (docksChanged) refreshCarGroups()
+        if (ds.size < 2) return
+        for (i in ds.indices) for (j in i + 1 until ds.size) {
+            val a = ds[i]
+            val b = ds[j]
+            val ba = partBody[a.id] ?: continue
+            val bb = partBody[b.id] ?: continue
+            if (ba === bb) continue
+            val adj = dockAdj(a, b)
+            if (!canAll && !adj) continue
+            if (docks.any { (it.a === a && it.b === b) || (it.a === b && it.b === a) }) continue
+            val pa = ba.getWorldPoint(partLocal[a.id]!!)
+            val pb = bb.getWorldPoint(partLocal[b.id]!!)
+            val dx = pb.x - pa.x
+            val dy = pb.y - pa.y
+            val dist = sqrt(dx * dx + dy * dy)
+            val range = max(a.get("range"), b.get("range"))
+            if (dist < range || adj) {
+                val mid = Vec2((pa.x + pb.x) / 2f, (pa.y + pb.y) / 2f)
+                val wj = WeldJointDef()
+                wj.initialize(ba, bb, mid)
+                val jt = world.createJoint(wj)
+                docks.add(Dock(a, b, jt, grp(a), min(a.get("strength"), b.get("strength"))))
+                docksChanged = true
+                say("Состыковались")
+            } else if (dist < range * 3f && dist > 0.001f) {
+                // магнитное притяжение помогает навестись
+                val f = 25f
+                ba.applyForce(Vec2(dx / dist * f, dy / dist * f), pa)
+                bb.applyForce(Vec2(-dx / dist * f, -dy / dist * f), pb)
+            }
+        }
+    }
+
+    private fun processTnt() {
+        if (sboxes.none { it.boom }) return
+        val boomed = sboxes.filter { it.boom }
+        for (b in boomed) {
+            val pos = Vec2(b.body.position)
+            sboxes.remove(b)
+            world.destroyBody(b.body)
+            explode(pos, 3.2f, 60f)
+            for (o in sboxes) {
+                if (o.tnt && (o.body.position.x - pos.x).let { it * it } + (o.body.position.y - pos.y).let { it * it } < 2.6f * 2.6f) o.boom = true
+            }
+        }
+    }
+
+    private fun processProjectiles() {
+        if (projectiles.isEmpty()) return
+        val it = projectiles.iterator()
+        while (it.hasNext()) {
+            val p = it.next()
+            if (p.hit || p.life <= 0f || p.body.position.y < -30f) {
+                val pos = Vec2(p.body.position)
+                it.remove()
+                world.destroyBody(p.body)
+                if (p.hit || p.life > 0f) explode(pos, p.radius, p.blast)
+            }
+        }
+    }
+
+    /** Водитель (свин) управляет только газом/тормозом; пульт управления — всем. */
+    var canDrive = true
+        private set
+    var canAll = true
+        private set
+
+    private fun updateControl() {
+        if (!needControl) { canDrive = true; canAll = true; return }
+        val pig = d.parts.any { it.type == PartType.PIG && it.id !in dead && it.id !in detached }
+        val con = d.parts.any { it.type == PartType.CONTROL && it.id !in dead && it.id !in detached }
+        val drive = pig || con
+        if (canDrive && !drive && d.parts.any { it.type == PartType.PIG || it.type == PartType.CONTROL }) say("Потеряно управление!")
+        else if (canAll && !con && drive && d.parts.any { it.type == PartType.CONTROL }) say("Потерян пульт управления")
+        canDrive = drive
+        canAll = con
+    }
+
+    private fun control(dt: Float) {
+        updateControl()
+        updateSensors()
+        updateWinches(dt)
+        for (pr in projectiles) pr.life -= dt
+        val wTorque = HashMap<Int, Float>()
+        val wSpeed = HashMap<Int, Float>()
+        // пробитый бак теряет бензин
+        if (d.damage > 0f) {
+            for (t in d.parts) {
+                if (t.type != PartType.TANK || t.id in dead) continue
+                val frac = (hp[t.id] ?: 0f) / (maxHp[t.id] ?: 1f)
+                val cur = fuel[t.id] ?: 0f
+                if (frac < 0.6f && cur > 0f) {
+                    val leak = (capacity[t.id] ?: 0f) * 0.04f * (1f - frac / 0.6f) * dt
+                    fuel[t.id] = max(0f, cur - leak)
+                }
+            }
+        }
+        for (src in d.parts) {
+            if (src.type != PartType.ENGINE && src.type != PartType.MOTOR) continue
+            if (src.id in dead) { powered[src.id] = 0f; continue }
+            val thr = thrOf(src)
+            val isEngine = src.type == PartType.ENGINE
+            val want = if (isEngine) LinkType.HOSE else LinkType.WIRE
+            val store = if (isEngine) fuel else charge
+            var supply = -1
+            for (l in d.links) {
+                if (!linkIs(l, want) || l.id in brokenLinks) continue
+                val other = if (l.a == src.id) l.b else if (l.b == src.id) l.a else continue
+                if ((store[other] ?: 0f) > 0f) { supply = other; break }
+            }
+            val active = supply >= 0 && abs(thr) > 0.01f
+            powered[src.id] = if (active) abs(thr) else 0f
+            if (!active) continue
+            val pw = src.get("power")
+            store[supply] = max(0f, (store[supply] ?: 0f) - src.get("rate") * (pw / 60f) * abs(thr) * dt)
+            for (l in d.links) {
+                if (l.type != LinkType.SHAFT || l.a != src.id || l.id in brokenLinks) continue
+                var ratio = l.get("ratio")
+                if (abs(ratio) < 0.2f) ratio = if (ratio < 0f) -0.2f else 0.2f
+                val spd = thr * src.get("speed") / ratio
+                val tq = pw * abs(ratio) * abs(thr)
+                wTorque[l.b] = (wTorque[l.b] ?: 0f) + tq
+                wSpeed[l.b] = (wSpeed[l.b] ?: 0f) + tq * spd
+            }
+        }
+        // автономные мотор-колёса: свой мотор, питание от батареи по проводу
+        for (p in d.parts) {
+            if (p.type != PartType.AUTOWHEEL) continue
+            if (p.id in dead) { powered[p.id] = 0f; continue }
+            val thr = thrOf(p)
+            val sup = supplyFor(p, LinkType.WIRE, charge)
+            if (sup < 0 || abs(thr) < 0.01f) { powered[p.id] = 0f; continue }
+            val pw = p.get("power")
+            charge[sup] = max(0f, (charge[sup] ?: 0f) - p.get("rate") * (pw / 60f) * abs(thr) * dt)
+            powered[p.id] = abs(thr)
+            wTorque[p.id] = (wTorque[p.id] ?: 0f) + pw * abs(thr)
+            wSpeed[p.id] = (wSpeed[p.id] ?: 0f) + pw * abs(thr) * thr * p.get("speed")
+        }
+        // мотор-ступицы: крутят ротор (связи «Ротор»), питание от батареи по проводу
+        for (p in d.parts) {
+            if (p.type != PartType.HUBMOTOR) continue
+            if (p.id in dead) { powered[p.id] = 0f; continue }
+            val thr = thrOf(p)
+            val sup = supplyFor(p, LinkType.WIRE, charge)
+            if (sup < 0 || abs(thr) < 0.01f) { powered[p.id] = 0f; continue }
+            val pw = p.get("power")
+            charge[sup] = max(0f, (charge[sup] ?: 0f) - p.get("rate") * (pw / 60f) * abs(thr) * dt)
+            powered[p.id] = abs(thr)
+            wTorque[p.id] = pw * abs(thr)
+            wSpeed[p.id] = pw * abs(thr) * thr * p.get("speed")
+        }
+        // ускорители, пропеллеры, реактивные, ракетницы
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            if (p.type != PartType.ROCKET && p.type != PartType.PROPELLER &&
+                p.type != PartType.JET && p.type != PartType.LAUNCHER) continue
+            val body = partBody[p.id] ?: continue
+            val g = grp(p)
+            var f = 0f
+            when (p.type) {
+                PartType.ROCKET -> {
+                    val left = fuel[p.id] ?: 0f
+                    if ((canAll && gBoost[g] || sg(p)) && left > 0f) {
+                        f = p.get("thrust")
+                        fuel[p.id] = max(0f, left - dt)
+                        powered[p.id] = 1f
+                    } else powered[p.id] = 0f
+                }
+                PartType.JET -> {
+                    val sup = supplyFor(p, LinkType.HOSE, fuel)
+                    if ((canAll && gBoost[g] || sg(p)) && sup >= 0) {
+                        f = p.get("thrust")
+                        fuel[sup] = max(0f, (fuel[sup] ?: 0f) - p.get("rate") * dt)
+                        powered[p.id] = 1f
+                    } else powered[p.id] = 0f
+                }
+                PartType.PROPELLER -> {
+                    val thrP = thrOf(p)
+                    val sup = supplyFor(p, LinkType.WIRE, charge)
+                    if (sup >= 0 && abs(thrP) > 0.01f) {
+                        f = p.get("thrust") * thrP
+                        charge[sup] = max(0f, (charge[sup] ?: 0f) - p.get("rate") * (p.get("thrust") / 60f) * abs(thrP) * dt)
+                        powered[p.id] = abs(thrP)
+                    } else powered[p.id] = 0f
+                }
+                else -> { // LAUNCHER
+                    val rl = max(0f, (reload[p.id] ?: 0f) - dt)
+                    reload[p.id] = rl
+                    val fl = max(0f, (flash[p.id] ?: 0f) - dt)
+                    flash[p.id] = fl
+                    powered[p.id] = if (fl > 0f) 1f else 0f
+                    if ((canAll && gFire[g] || sg(p)) && rl <= 0f && (fuel[p.id] ?: 0f) >= 1f) {
+                        fuel[p.id] = (fuel[p.id] ?: 0f) - 1f
+                        reload[p.id] = p.get("reload")
+                        flash[p.id] = 0.12f
+                        fire(p, body)
+                    }
+                }
+            }
+            if (f == 0f) continue
+            val a = body.angle + p.dirDeg() * RAD
+            body.applyForce(Vec2(cos(a) * f, sin(a) * f), body.getWorldPoint(partLocal[p.id]!!))
+        }
+        // динамит: по кнопке, с задержкой запала
+        var toBlow: ArrayList<Part>? = null
+        for (p in d.parts) {
+            if (p.type != PartType.DYNAMITE || p.id in dead) continue
+            val g = grp(p)
+            if ((canAll && gDet[g] || sg(p)) && !fuse.containsKey(p.id)) fuse[p.id] = p.get("delay")
+            val f = fuse[p.id] ?: continue
+            powered[p.id] = 1f
+            if (f <= 0f) {
+                if (toBlow == null) toBlow = ArrayList()
+                toBlow.add(p)
+            } else fuse[p.id] = f - dt
+        }
+        toBlow?.forEach { detonate(it) }
+        // парашюты: купол раскрывается плавно, сопротивление ~ скорость² (решается неявно,
+        // поэтому устойчиво на любой скорости). Тормозится вся машина целиком, без вращающего момента.
+        for (p in d.parts) {
+            if (p.type != PartType.PARACHUTE || p.id in dead) continue
+            val body = partBody[p.id] ?: continue
+            val want = (canAll && gChute[grp(p)]) || sg(p)
+            var open = chuteOpen[p.id] ?: 0f
+            open = if (want) min(1f, open + dt / 0.6f) else max(0f, open - dt / 0.3f)
+            chuteOpen[p.id] = open
+            powered[p.id] = open
+            val pt = body.getWorldPoint(partLocal[p.id]!!)
+            val v = body.getLinearVelocityFromWorldPoint(pt)
+            val sp = sqrt(v.x * v.x + v.y * v.y)
+            // направление купола: назад по ходу, а на малой скорости — вверх
+            val target = if (sp > 1.5f) kotlin.math.atan2(-v.y, -v.x) else 1.5707964f
+            var ang = chuteAng[p.id] ?: 1.5707964f
+            var da = target - ang
+            while (da > 3.1415927f) da -= 6.2831855f
+            while (da < -3.1415927f) da += 6.2831855f
+            chuteAng[p.id] = ang + da * min(1f, dt * 6f)
+            if (open <= 0.01f || sp < 0.05f) continue
+            var mTot = 0f
+            val bodies = HashSet<Body>()
+            for (q in d.parts) {
+                if (q.id in dead) continue
+                partBody[q.id]?.let { if (bodies.add(it)) mTot += it.mass }
+            }
+            if (mTot <= 0f) continue
+            val k = 0.6f * p.get("drag") * open / mTot
+            val newSp = sp / (1f + k * sp * dt)
+            val f = (sp - newSp) / sp
+            val dvx = v.x * f
+            val dvy = v.y * f
+            for (bd in bodies) {
+                val lv = bd.linearVelocity
+                bd.linearVelocity = Vec2(lv.x - dvx, lv.y - dvy)
+            }
+            body.angularVelocity = body.angularVelocity * (1f - min(0.9f, 2f * open * dt))
+        }
+        // поршни
+        for (l in d.links) {
+            if (l.type != LinkType.PISTON || l.id in brokenLinks) continue
+            val j = linkJoint[l.id] as? PrismaticJoint ?: continue
+            val btn = if (canAll) gPiston[grp(l)] else 0f
+            val cmd = if (btn != 0f) btn else (mechCmd(l, true) ?: 0f)
+            j.setMaxMotorForce(l.get("force"))
+            j.setMotorSpeed(cmd * l.get("speed"))
+        }
+        // гироскопы
+        for (p in d.parts) {
+            if (p.type != PartType.GYRO || p.id in dead) continue
+            val body = partBody[p.id] ?: continue
+            val on = gGyro[grp(p)] || sg(p)
+            powered[p.id] = if (on) 1f else 0f
+            if (!on) continue
+            val tq = p.get("torque")
+            var err = p.get("angle") * RAD - body.angle
+            while (err > 3.1415927f) err -= 6.2831855f
+            while (err < -3.1415927f) err += 6.2831855f
+            val w = body.angularVelocity
+            val lim = body.inertia * abs(w) / dt
+            val damp = (-tq * 0.35f * w).coerceIn(-lim, lim)
+            val t = (tq * (err / 0.5f).coerceIn(-1f, 1f) + damp).coerceIn(-tq * 1.3f, tq * 1.3f)
+            body.applyTorque(t)
+        }
+        updateDocks()
+        // сервоприводы: держат угол servoCmd * angle
+        for (l in d.links) {
+            if (l.type != LinkType.SERVO || l.id in brokenLinks) continue
+            val j = linkJoint[l.id] as? RevoluteJoint ?: continue
+            val btn = if (canAll) gServo[grp(l)] else 0f
+            val target = (if (btn != 0f) btn else (mechCmd(l, false) ?: 0f)) * l.get("angle") * RAD
+            val err = target - j.jointAngle
+            j.setMaxMotorTorque(l.get("torque"))
+            j.setMotorSpeed((err * 12f).coerceIn(-l.get("speed"), l.get("speed")))
+        }
+        for (l in d.links) {
+            if (l.type != LinkType.ROTOR || l.id in brokenLinks) continue
+            val j = linkJoint[l.id] as? RevoluteJoint ?: continue
+            val hid = l.a
+            val react = j.getMotorTorque(1f / DT)
+            if (react != 0f) j.bodyA.applyTorque(REACT_COMP * react)
+            val tq = wTorque[hid] ?: 0f
+            val ratio = max(0.2f, l.get("ratio"))
+            val sgn = if (l.get("dirn") > 0.5f) -1f else 1f
+            if ((brake && canDrive) || sigBraked(hid)) {
+                j.setMotorSpeed(0f)
+                j.setMaxMotorTorque(BRAKE_TORQUE)
+            } else if (tq > 0f) {
+                j.setMotorSpeed(-sgn * (wSpeed[hid] ?: 0f) / tq / ratio)
+                j.setMaxMotorTorque(tq * ratio)
+            } else {
+                j.setMotorSpeed(0f)
+                j.setMaxMotorTorque(0f)
+            }
+        }
+        for ((id, j) in wheelJoint) {
+            // антикрен: компенсируем часть реактивного момента мотора, иначе короткая
+            // машина с колесом прямо на двигателе опрокидывается и стоит на боку
+            val react = j.getMotorTorque(1f / DT)
+            if (react != 0f) j.bodyA.applyTorque(REACT_COMP * react)
+            val tq = wTorque[id] ?: 0f
+            if ((brake && canDrive) || sigBraked(id)) {
+                j.setMotorSpeed(0f)
+                j.setMaxMotorTorque(BRAKE_TORQUE)
+            } else if (tq > 0f) {
+                // положительная скорость колеса = вправо = по часовой стрелке (отрицательный угол)
+                j.setMotorSpeed(-(wSpeed[id] ?: 0f) / tq)
+                j.setMaxMotorTorque(tq)
+            } else {
+                j.setMotorSpeed(0f)
+                j.setMaxMotorTorque(0f)
+            }
+        }
+        // свободные колёса (на валу, не закреплённые на раме) крутятся напрямую
+        for (w in d.parts) {
+            if (!w.isWheel || w.id in dead || wheelJoint.containsKey(w.id)) continue
+            val body = partBody[w.id] ?: continue
+            val tq = wTorque[w.id] ?: 0f
+            if ((brake && canDrive) || sigBraked(w.id)) {
+                body.applyTorque(BRAKE_TORQUE * (-body.angularVelocity * 0.5f).coerceIn(-1f, 1f))
+            } else if (tq > 0f) {
+                val target = -(wSpeed[w.id] ?: 0f) / tq
+                body.applyTorque(tq * ((target - body.angularVelocity) * 0.5f).coerceIn(-1f, 1f))
+            }
+        }
+    }
+
+    fun step(frameDt: Float) {
+        acc += min(frameDt, 0.05f)
+        var n = 0
+        while (acc >= DT && n < 4) {
+            snapshot()
+            control(DT)
+            world.step(DT, 8, 3)
+            processProjectiles()
+            processTnt()
+            applyDamage() // только после шага: во время шага менять мир нельзя
+            checkTethers()
+            if (dirty) { releaseDocks(); rewire(); dirty = false }
+            acc -= DT
+            time += DT
+            n++
+        }
+        if (n == 4) acc = 0f
+        alpha = (acc / DT).coerceIn(0f, 1f)
+        updateDebris(min(frameDt, 0.05f))
+    }
+
+    private fun snapshot() {
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            prevPos[p.id] = partPos(p)
+            prevAng[p.id] = partAngle(p)
+        }
+        for (b in sboxes) { b.px = b.body.position.x; b.py = b.body.position.y; b.pa = b.body.angle }
+        for (pr in projectiles) { pr.px = pr.body.position.x; pr.py = pr.body.position.y }
+    }
+
+    // ---------------- повреждения ----------------
+
+    private fun say(msg: String) {
+        event = msg
+        eventTime = time
+    }
+
+    /**
+     * Масса всей конструкции, которая принимает удар вместе с этой деталью:
+     * тело детали + колёса, закреплённые на нём (а для колеса — ещё и рама, на которой оно сидит).
+     * Раньше делили на массу одной детали, и колесо «чувствовало» удар всей машины.
+     */
+    private fun effMass(f: Fixture, p: Part): Float {
+        var m = f.body.mass
+        if (p.isWheel) {
+            val hb = wheelHost[p.id]?.let { partBody[it] }
+            if (hb != null) m += hb.mass + hostedWheelMass(hb, p.id)
+        } else {
+            m += hostedWheelMass(f.body, -1)
+        }
+        return m
+    }
+
+    private fun hostedWheelMass(hb: Body, exclude: Int): Float {
+        var sum = 0f
+        for ((w, h) in wheelHost) {
+            if (w == exclude || w in dead) continue
+            if (partBody[h] === hb) sum += partBody[w]?.mass ?: 0f
+        }
+        return sum
+    }
+
+    /** Вызывается из слушателя контактов (внутри шага), поэтому только копит данные. */
+    private fun hit(f: Fixture, impulse: Float) {
+        if (d.damage <= 0f) return
+        val p = f.userData as? Part ?: return
+        if (p.id in dead) return
+        val mass = effMass(f, p)
+        if (mass <= 0f) return
+        var dv = impulse / mass * d.damage
+        // прочнее деталь — меньше эффективный удар; шины и уже отлетевшие детали терпят больше
+        dv *= sqrt(100f / max(10f, maxHp[p.id] ?: 100f))
+        if (p.isWheel) dv *= 0.6f
+        if (p.id in detached) dv *= 0.6f
+        if (dv <= SAFE_DV) return
+        pendingDmg[p.id] = (pendingDmg[p.id] ?: 0f) + (dv - SAFE_DV) * DMG_PER_DV
+        pendingDv[p.id] = max(pendingDv[p.id] ?: 0f, dv)
+    }
+
+    private fun applyDamage() {
+        if (pendingDmg.isEmpty()) return
+        val ids = ArrayList(pendingDmg.keys)
+        val dmgs = ArrayList(pendingDmg.values)
+        val dvs = ids.map { pendingDv[it] ?: 0f }
+        pendingDmg.clear()
+        pendingDv.clear()
+        for (i in ids.indices) {
+            val id = ids[i]
+            if (id in dead) continue
+            val p = d.part(id) ?: continue
+            val left = (hp[id] ?: 0f) - dmgs[i]
+            hp[id] = left
+            if (left <= 0f || dvs[i] >= BREAK_DV) {
+                destroyPart(p)
+            } else if (dvs[i] >= DETACH_DV && canDetach(p)) {
+                detachPart(p)
+            }
+        }
+    }
+
+    private fun canDetach(p: Part): Boolean {
+        if (p.id in detached) return false
+        if (p.isWheel) return wheelHost.containsKey(p.id)
+        val body = partBody[p.id] ?: return false
+        var n = 0
+        for (q in d.parts) if (!q.isWheel && q.id !in dead && partBody[q.id] === body) n++
+        return n > 1
+    }
+
+    /** Деталь отлетает от машины целой. */
+    private fun detachPart(p: Part) {
+        detached.add(p.id)
+        lostParts++
+        val side = if ((partLocal[p.id]?.x ?: 0f) >= 0f) 1f else -1f
+        if (p.isWheel) {
+            wheelHost.remove(p.id)
+            val b = partBody[p.id]
+            if (b != null) b.linearVelocity = Vec2(b.linearVelocity.x + side * 1.2f, b.linearVelocity.y + 2.5f)
+        } else {
+            val old = partBody[p.id]
+            if (old != null) {
+                moveParts(listOf(p), side * 1.5f, 2.5f)
+                splitBody(old)
+            }
+        }
+        dirty = true
+        say("Отлетело: ${p.type.title}")
+    }
+
+    /** Переносит детали с их тела на новое отдельное тело (они продолжают лететь с той же скоростью). */
+    private fun moveParts(ps: List<Part>, kickX: Float, kickY: Float) {
+        val old = partBody[ps[0].id] ?: return
+        val bd = BodyDef()
+        bd.type = BodyType.DYNAMIC
+        bd.position.set(old.position)
+        bd.angle = old.angle
+        bd.angularDamping = 0.05f
+        val nb = world.createBody(bd)
+        for (p in ps) {
+            val c = partLocal[p.id] ?: continue
+            partFixture[p.id]?.let { old.destroyFixture(it) }
+            partFixture[p.id] = nb.createFixture(fixtureFor(p, c))
+            partBody[p.id] = nb
+        }
+        val v = old.getLinearVelocityFromWorldPoint(nb.worldCenter)
+        nb.linearVelocity = Vec2(v.x + kickX, v.y + kickY)
+        nb.angularVelocity = old.angularVelocity
+    }
+
+    /** Если после потери детали рама развалилась на куски — каждый кусок получает своё тело. */
+    private fun splitBody(old: Body) {
+        val rest = d.parts.filter { !it.isWheel && it.id !in dead && partBody[it.id] === old }
+        if (rest.isEmpty()) {
+            old.isActive = false
+            return
+        }
+        if (rest.size < 2) return
+        val comps = components(rest).sortedByDescending { it.size }
+        for (i in 1 until comps.size) moveParts(comps[i], 0f, 0f)
+        if (comps.size > 1) dirty = true
+    }
+
+    private fun destroyPart(p: Part) {
+        if (p.id in dead) return
+        dead.add(p.id)
+        brokenParts++
+        // динамит, разрушенный ударом, взрывается (если включено «Взрыв от удара»)
+        if (p.type == PartType.DYNAMITE && spent.add(p.id) && p.get("impact") > 0.5f) {
+            explode(partPos(p), p.get("radius"), p.get("blast"))
+        }
+        // осколки
+        val pos = partPos(p)
+        val vel = partBody[p.id]?.linearVelocity ?: Vec2(0f, 0f)
+        for (i in 0 until 8) {
+            val a = i * 0.785f + (i % 3) * 0.2f
+            val sp = 2f + (i % 4)
+            debris.add(Debris(pos.x, pos.y, vel.x * 0.5f + cos(a) * sp, vel.y * 0.5f + sin(a) * sp + 2f, p.type.color, 2.5f))
+        }
+        if (p.type == PartType.TANK) fuel[p.id] = 0f
+        if (p.type == PartType.BATTERY) charge[p.id] = 0f
+        for (l in d.links) {
+            if (l.a == p.id || l.b == p.id) brokenLinks.add(l.id)
+        }
+        // колёса, которые держались на этой детали, становятся свободными
+        val orphans = ArrayList<Int>()
+        for ((w, h) in wheelHost) if (h == p.id) orphans.add(w)
+        for (w in orphans) wheelHost.remove(w)
+        wheelHost.remove(p.id)
+        val body = partBody[p.id]
+        if (p.isWheel) {
+            if (body != null) world.destroyBody(body)
+        } else if (body != null) {
+            partFixture.remove(p.id)?.let { body.destroyFixture(it) }
+            splitBody(body)
+        }
+        dirty = true
+        say("Сломалось: ${p.type.title}")
+    }
+
+    private fun updateDebris(dt: Float) {
+        val bi = booms.iterator()
+        while (bi.hasNext()) { val b = bi.next(); b.t += dt; if (b.t > 0.45f) bi.remove() }
+        val iter = debris.iterator()
+        while (iter.hasNext()) {
+            val p = iter.next()
+            p.life -= dt
+            if (p.life <= 0f) { iter.remove(); continue }
+            p.vy -= 9.8f * dt
+            p.x += p.vx * dt
+            p.y += p.vy * dt
+            val gh = Terrain.height(p.x, d.hills, d.map)
+            if (p.y < gh) { p.y = gh; p.vy = -p.vy * 0.4f; p.vx *= 0.7f }
+        }
+    }
+
+    // ---------------- чтение состояния ----------------
+
+    fun partPos(p: Part): Vec2 {
+        val b = partBody[p.id] ?: return Vec2(p.gx.toFloat(), p.gy.toFloat())
+        return b.getWorldPoint(partLocal[p.id]!!)
+    }
+
+    fun sboxPos(b: SBox): Vec2 {
+        val c = b.body.position
+        return Vec2(b.px + (c.x - b.px) * alpha, b.py + (c.y - b.py) * alpha)
+    }
+    fun sboxAngle(b: SBox): Float = b.pa + (b.body.angle - b.pa) * alpha
+    fun projPos(p: Proj): Vec2 {
+        val c = p.body.position
+        return Vec2(p.px + (c.x - p.px) * alpha, p.py + (c.y - p.py) * alpha)
+    }
+
+    fun chuteOpenAmt(p: Part): Float = chuteOpen[p.id] ?: 0f
+    fun chuteAngle(p: Part): Float = chuteAng[p.id] ?: 1.5707964f
+
+    fun partAngle(p: Part): Float = partBody[p.id]?.angle ?: 0f
+
+    /** Положение для рисования: плавно между прошлым и текущим шагом физики. */
+    fun partPosI(p: Part): Vec2 {
+        val cur = partPos(p)
+        val pr = prevPos[p.id] ?: return cur
+        return Vec2(pr.x + (cur.x - pr.x) * alpha, pr.y + (cur.y - pr.y) * alpha)
+    }
+
+    fun partAngleI(p: Part): Float {
+        val cur = partAngle(p)
+        val pr = prevAng[p.id] ?: return cur
+        return pr + (cur - pr) * alpha
+    }
+
+    /** Центр машины для камеры (тоже сглаженный). */
+    fun centerI(): Vec2 {
+        var sx = 0f
+        var sy = 0f
+        var n = 0
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            val w = partPosI(p)
+            sx += w.x; sy += w.y; n++
+        }
+        if (n > 0) lastCenterI = Vec2(sx / n, sy / n)
+        return lastCenterI
+    }
+    private var lastCenterI = Vec2(0f, 0f)
+
+    fun center(): Vec2 {
+        var sx = 0f
+        var sy = 0f
+        var n = 0
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            val w = partPos(p)
+            sx += w.x; sy += w.y; n++
+        }
+        if (n > 0) lastCenter = Vec2(sx / n, sy / n)
+        return lastCenter
+    }
+
+    /** Скорость в м/с по x. */
+    fun speed(): Float {
+        for (p in d.parts) {
+            if (p.id in dead) continue
+            return partBody[p.id]?.linearVelocity?.x ?: 0f
+        }
+        return 0f
+    }
+
+    fun hpFrac(p: Part): Float = ((hp[p.id] ?: 0f) / (maxHp[p.id] ?: 1f)).coerceIn(0f, 1f)
+
+    fun totalFuel(): Pair<Float, Float> = total(fuel, PartType.TANK)
+    fun totalCharge(): Pair<Float, Float> = total(charge, PartType.BATTERY)
+
+    private fun total(m: HashMap<Int, Float>, t: PartType): Pair<Float, Float> {
+        var cur = 0f
+        var cap = 0f
+        for (p in d.parts) {
+            if (p.type != t) continue
+            cur += m[p.id] ?: 0f
+            cap += capacity[p.id] ?: 0f
+        }
+        return Pair(cur, cap)
+    }
+
+    fun level(p: Part): Float {
+        if (p.type == PartType.REGULATOR) return regLvl(p)
+        if (p.type == PartType.CHARGESENSOR) {
+            val tot = if (p.get("what") > 0.5f) totalFuel() else totalCharge()
+            return if (tot.second > 0f) (tot.first / tot.second).coerceIn(0f, 1f) else 0f
+        }
+        val cap = capacity[p.id] ?: return 1f
+        val cur = (if (p.type == PartType.TANK || p.type == PartType.ROCKET || p.type == PartType.LAUNCHER) fuel[p.id] else charge[p.id]) ?: 0f
+        return if (cap <= 0f) 0f else (cur / cap).coerceIn(0f, 1f)
+    }
+}
