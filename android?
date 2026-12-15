@@ -3,11 +3,13 @@ package com.example.pigsandbox
 import org.jbox2d.callbacks.ContactImpulse
 import org.jbox2d.callbacks.RayCastCallback
 import org.jbox2d.callbacks.ContactListener
+import org.jbox2d.callbacks.ContactFilter
 import org.jbox2d.collision.Manifold
 import org.jbox2d.collision.WorldManifold
 import org.jbox2d.collision.shapes.CircleShape
 import org.jbox2d.collision.shapes.EdgeShape
 import org.jbox2d.collision.shapes.PolygonShape
+import org.jbox2d.collision.shapes.ShapeType
 import org.jbox2d.common.Vec2
 import org.jbox2d.dynamics.Body
 import org.jbox2d.dynamics.BodyDef
@@ -329,6 +331,17 @@ class Sim(val d: Design, val needControl: Boolean = true) {
         private set
 
     init {
+        // JBox2D has no EdgeShape-EdgeShape contact implementation. Without this
+        // filter, overlapping edge AABBs can reach popContact() with an empty
+        // ContactRegister and crash the simulation. Keep all supported pairs.
+        world.setContactFilter(object : ContactFilter() {
+            override fun shouldCollide(fixtureA: Fixture, fixtureB: Fixture): Boolean {
+                if (fixtureA.type == ShapeType.EDGE && fixtureB.type == ShapeType.EDGE) {
+                    return false
+                }
+                return super.shouldCollide(fixtureA, fixtureB)
+            }
+        })
         if (d.map == Terrain.SPACE_MAP) {
             buildCelestialBodies()
             dx = celestialBodies.firstOrNull { it.name == "Земля" }?.x ?: 0f
