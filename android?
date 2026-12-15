@@ -282,7 +282,6 @@ class Sim(val d: Design, val needControl: Boolean = true) {
     /** [left, right, y] для отрисовки физических стартовых площадок. */
     val launchPlatforms = ArrayList<FloatArray>()
     /** Площадки, приваренные к вращающимся планетам: body + локальные границы X и высота. */
-    private val movingLaunchPlatforms = ArrayList<Triple<Body, FloatArray, FloatArray>>()
 
     // ---- повреждения ----
     val hp = HashMap<Int, Float>()
@@ -1194,49 +1193,6 @@ class Sim(val d: Design, val needControl: Boolean = true) {
                 }
             }
             b = b.next
-        }
-    }
-
-    /** Стартовая площадка на Земле — отдельное физическое тело, приваренное к планете.
-     * Она движется вместе с Землёй, поэтому стартовый аппарат не остаётся в пустоте,
-     * пока планета уходит по орбите.
-     */
-    private fun createSpaceLaunchPlatform(left: Float, right: Float): Float {
-        // Каждому новому аппарату нужна площадка своей ширины: нельзя молча
-        // переиспользовать первую, иначе широкая ракета может появиться за её краем.
-        val earth = celestialBodies.firstOrNull { it.name == "Земля" } ?: return 0f
-        val earthBody = earth.body ?: return earth.y + earth.radius + 0.08f
-        val localLeft = min(left, right)
-        val localRight = max(left, right)
-        val localY = earth.radius + 0.08f
-        val bd = BodyDef().also {
-            it.type = BodyType.DYNAMIC
-            it.position.set(earthBody.position)
-            it.linearVelocity.set(earthBody.linearVelocity)
-            it.fixedRotation = true
-            it.linearDamping = 0f
-            it.angularDamping = 0f
-        }
-        val platform = world.createBody(bd)
-        val edge = EdgeShape()
-        edge.set(Vec2(localLeft, localY), Vec2(localRight, localY))
-        val fd = FixtureDef().also { it.shape = edge; it.friction = 1.1f; it.restitution = 0.02f }
-        platform.createFixture(fd)
-        val weld = WeldJointDef()
-        weld.initialize(earthBody, platform, earthBody.worldCenter)
-        weld.collideConnected = false
-        world.createJoint(weld)
-        val bounds = floatArrayOf(earth.x + localLeft, earth.x + localRight, earth.y + localY)
-        movingLaunchPlatforms.add(Triple(platform, bounds, floatArrayOf(localLeft, localRight, localY)))
-        launchPlatforms.add(bounds)
-        return bounds[2]
-    }
-
-    private fun updateMovingLaunchPlatforms() {
-        for ((body, bounds, local) in movingLaunchPlatforms) {
-            bounds[0] = body.position.x + local[0]
-            bounds[1] = body.position.x + local[1]
-            bounds[2] = body.position.y + local[2]
         }
     }
 
@@ -3062,14 +3018,12 @@ class Sim(val d: Design, val needControl: Boolean = true) {
             powerBudgetFraction.clear()
             if (d.map == Terrain.SPACE_MAP) {
                 updateCelestialPositions()
-                updateMovingLaunchPlatforms()
             }
             control(DT)
             if (d.map == Terrain.SPACE_MAP) applyCelestialGravity()
             world.step(DT, 8, 3)
             if (d.map == Terrain.SPACE_MAP) {
                 updateCelestialPositions()
-                updateMovingLaunchPlatforms()
             }
             transferDockResources()
             processProjectiles()
